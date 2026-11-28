@@ -1,9 +1,10 @@
 import { isSafeBundlePath } from "./bundle.ts";
+import { MAX_ZIP_EXPANDED_BYTES } from "./limits.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const MAX_FILES = 100;
-const MAX_ARCHIVE_BYTES = 20 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES = MAX_ZIP_EXPANDED_BYTES;
 
 interface CentralEntry {
   name: Uint8Array;

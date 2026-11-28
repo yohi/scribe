@@ -13,7 +13,12 @@ export class FixtureProvider implements CrawlProvider {
     terminal: CrawlJob = { status: "completed" },
   ) {
     this.pages = pages;
-    this.terminal = terminal;
+    const fixtureTotal = pages.reduce((total, page) => total + page.records.length, 0);
+    this.terminal = {
+      ...terminal,
+      total: terminal.total ?? fixtureTotal,
+      finished: terminal.finished ?? fixtureTotal,
+    };
   }
 
   async submit(request: CrawlRequest): Promise<string> {
