@@ -1,0 +1,24 @@
+[
+  {
+    "url": "https://opencode.ai/docs/",
+    "status": "completed",
+    "outcome": "success",
+    "markdown": "# OpenCode Docs\n\n## Install\n\n```bash\nnpm install -g opencode-ai\n```\n\n| Runtime | Supported |\n| --- | --- |\n| Node.js | Yes |\n",
+    "metadata": {
+      "url": "https://opencode.ai/docs/",
+      "status": 200,
+      "title": "Documentation"
+    }
+  },
+  {
+    "url": "https://opencode.ai/docs/config/",
+    "status": "completed",
+    "outcome": "success",
+    "markdown": "# Configuration\n\n> **Note:** Settings are stored locally.\n\n- `theme`: UI theme\n- `model`: selected model\n",
+    "metadata": {
+      "url": "https://opencode.ai/docs/config/",
+      "status": 200,
+      "title": "Configuration"
+    }
+  }
+]

@@ -1,0 +1,110 @@
+# Phase 1 bounded feasibility result
+
+**Result: LIMITED (offline fixture path only).** This is a feasibility harness, not the Personal MVP. No live crawl, Cloudflare deployment, R2 write, or browser download was performed.
+
+## Reproduce offline
+
+Requirements: Node.js with built-in TypeScript stripping (`node --experimental-strip-types`; exercised with Node 26.10.0). No npm package install is required.
+
+```sh
+npm test
+npm run bundle:fixture -- "/tmp/opencode/scribe-phase1-$(date +%s)"
+```
+
+The fixture command writes generated files and `bundle.zip` under a new output directory; it refuses to overwrite an existing directory/file. It reports bundle and ZIP byte sizes and SHA-256 values. Generated artifacts are not tracked by Git. The committed fixture pages are synthetic, not copied from OpenCode.
+
+## Observed results
+
+| Check | Result |
+|---|---|
+| Offline tests | PASS: 37 tests |
+| Fixture provider | PASS: 2 synthetic pages |
+| Scope/out-of-scope/duplicate handling | PASS |
+| Failed pages and page-limit coverage | PASS; marked partial |
+| Job timeout and repeated cursor | PASS; rejected |
+| Malformed provider response | PASS; rejected |
+| Manifest and SHA256SUMS | PASS; document/body and bundle entry digests verified |
+| ZIP | PASS; locally generated stored ZIP round-tripped, CRC checked, and external `unzip -t` accepted all entries |
+| ZIP traversal/absolute path | PASS; rejected |
+| Worker download auth | PASS in a local handler test with simulated `ctx.access`; unauthenticated denied |
+| Live authorization gate | PASS; missing any preflight flag denies live operation |
+| Coverage count reconciliation | PASS; provider totals, received records, outcomes, and bundled documents must reconcile |
+| Browser Run cursor handling | PASS; documented numeric cursor forwarded; string/malformed cursor rejected |
+| Consume-once authorization | PASS locally; two independent processes contended for one exclusive receipt and only one consumed it |
+| Provider response cap | PASS at 4 MiB boundary; excess rejected while ignoring a false-small `Content-Length` |
+| Request deadline | PASS in mock: request aborted and rejected at configured test deadline |
+| Markdown caps | PASS at 256 KiB per document boundary; over-limit document and >2 MiB collection rejected |
+| Bundle cap | PASS; bounded to 8 MiB before aggregate copy/hash work |
+| Cloudflare Browser Run jobs | 0 |
+| Acquired live pages | 0 |
+| Cloudflare Worker execution | NOT_RUN |
+| R2 storage | NOT_RUN |
+| Authenticated HTTP download from Cloudflare | NOT_RUN |
+| Actual browser download | NOT_VERIFIED |
+
+Local fixture artifact measurement (synthetic content, generated outside the repository):
+
+- Bundle entries: **4,650 bytes**
+- Concatenated sorted bundle SHA-256 (excluding ZIP container identity): `750ccf5ff69bbba62deef1ff7b3f1355f9c9725d9197904292f2d69bca7c1052`
+- ZIP: **5,622 bytes**
+- ZIP SHA-256: `17861db4e827f056c1697718f2c199d46792b24a2c9650c0ee9e595b67522014`
+
+Identity comparison:
+
+- Previous ZIP SHA-256: `61663f210d50fadb4efcf3064a111dab15cd65709f9bc3b3dfd35e8d0b6f1c06` (5,448 bytes)
+- Current ZIP SHA-256: `17861db4e827f056c1697718f2c199d46792b24a2c9650c0ee9e595b67522014` (5,622 bytes)
+- Changed: **yes**. Reason: manifest now records separate provider-reported, received, successful, failed, duplicate, rejected and omitted counts plus pagination/consistency state. Fixture input and document bodies are unchanged.
+
+These are local Node measurements, not Workers measurements. No Cloudflare usage or actual cost was incurred by a Cloudflare crawl, Worker, or R2 operation (none was run); this is not a zero-cost guarantee.
+
+## Bounded resource and completeness controls
+
+The offline harness enforces these hard bounds. They are conservative design limits, not evidence that the workload fits Workers Free:
+
+| Resource | Bound | Reason |
+|---|---:|---|
+| Crawl pages | 20 | Phase 1 approved scope; unchanged |
+| Provider records per result page / total job | 20 | Align result processing with the maximum crawl request |
+| Provider status response | 64 KiB | `limit=1` is intended as a lightweight status response |
+| Other Provider HTTP response body | 4 MiB | Bounds streaming buffers and parsed JSON; enforced on received bytes before JSON parsing, not only the header |
+| HTTP request deadline | 10 seconds | Bounds a stalled call; retries remain disabled |
+| Markdown per document | 256 KiB | Keeps individual strings and encodes bounded |
+| Markdown per collection | 2 MiB | Bounds retained text plus the combined Markdown copy |
+| Bundle entries before ZIP | 8 MiB | Leaves headroom for document and combined views, manifest, and checksum copies |
+| ZIP expanded content | 20 MiB | Existing limit; unchanged |
+
+UTF-8 Markdown sizes are counted without first encoding a copy. Bundle generation preflights a conservative size estimate, then checks the exact entry total before concatenation and aggregate hashing.
+
+Coverage keeps provider-reported total, received records, successful documents, duplicate, rejected, failed, and omitted counts distinct. Job and result totals must agree where both are reported; a complete result also requires received count to equal the provider total, count accounting to reconcile, and pagination completion. Missing totals, unknown/incomplete pagination, caps, failures, rejections, omissions, and mismatches are partial. A complete bounded result is **not** proof of site-wide completeness.
+
+The provider-neutral consume-once contract must succeed before POST. Its local offline implementation creates an exclusive `wx` receipt, flushes file and directory metadata, and never removes or reissues the receipt. Independent-process contention was tested locally. This does not establish durability or exclusivity in any Cloudflare runtime; no such runtime integration is configured, and live submission remains disabled by default.
+
+## Cloudflare preflight
+
+Official documentation was checked on 2026-11-29:
+
+- [Browser Run `/crawl`](https://developers.cloudflare.com/browser-run/quick-actions/crawl-endpoint/) (modified 2026-11-03): POST `https://api.cloudflare.com/client/v4/accounts/{account_id}/browser-run/crawl`, GET the same path with `/{job_id}`, `?limit=1` for lightweight status, `cursor` for paginated records, and optional `limit`/`status`. Its current example returns an integer `cursor` (for example `10`) and passes that value on the next request; this harness accepts only non-negative safe-integer cursors. Job states documented include `running`, `completed`, `errored`, `cancelled_due_to_timeout`, `cancelled_due_to_limits`, and `cancelled_by_user`; results expire after 14 days. The request supports `limit`, `depth`, `formats: ["markdown"]`, `render: false`, `options.includePatterns`, `includeExternalLinks`, `includeSubdomains`, `crawlPurposes`, and `contentUse`. This harness pins `crawlPurposes: ["search"]` and `contentUse: "reference"` instead of inheriting the more permissive API defaults.
+- The API reference/OpenAPI exposes the older path `/accounts/{account_id}/browser-rendering/crawl` alongside a numeric cursor schema. The current Quick Actions page documents `browser-run/crawl` and also shows a numeric cursor. The implementation follows the current Browser Run path and numeric cursor type; the endpoint-path discrepancy is unverified against a live API.
+- [Browser Run limits](https://developers.cloudflare.com/browser-run/limits/) (modified 2026-11-28): Workers Free allows 5 crawl jobs/day and up to 100 pages per crawl. That published limit does not prove this account's available quota or current usage.
+- [Browser Run pricing](https://developers.cloudflare.com/browser-run/pricing/) (modified 2026-11-20): browser-hour pricing is plan dependent. The crawl page additionally says `render:false` runs on Workers, is unbilled during beta, and will use Workers pricing after beta. Actual plan, beta/billing status, remaining quota, and per-job cost are unknown.
+- [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) and [limits](https://developers.cloudflare.com/workers/platform/limits/): published Free limits include 100,000 requests/day, 10 ms CPU/invocation and 128 MB memory. Those are published ceilings, not measurements or account-specific budget evidence.
+- [Workflows limits](https://developers.cloudflare.com/workflows/reference/limits/) and [pricing](https://developers.cloudflare.com/workflows/reference/pricing/): documented Free ceilings include 3,000 steps/day, 10 ms CPU per invocation, 1 MiB event/result payload and 100 MB persisted state. Workflows are not used in this harness.
+- [R2 limits](https://developers.cloudflare.com/r2/platform/limits/) and [pricing](https://developers.cloudflare.com/r2/pricing/): Standard free allowance is 10 GB-month, 1M Class A and 10M Class B operations/month; excess rates apply. No R2 bucket was inspected or written.
+- [Cloudflare Access JWT validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/): Workers can use `ctx.access` when Access is enabled in front of the Worker. Local tests simulate this context; no Access app or policy was configured.
+
+The prior Phase 1 read-only account/token preflight observation was HTTP 401 (`Invalid API Token`). It was not repeated for this correction. The account plan, Browser Run usage/quota, and token permissions remain **NOT_VERIFIED**. No crawl submission was attempted.
+
+The Browser Run options constrain discovered/followed links; they are not proof of DNS, redirect, subresource, or egress isolation. Post-fetch URL checks cannot prevent an unsafe request already made by a managed provider. No current official guarantee establishing those safety properties was verified. The scope check in this harness is defense-in-depth and is **not** an SSRF boundary. Live fetching remains disabled until the required network isolation properties are established with evidence, and plan/quota, billing exposure, and token authorization are independently verified. Owner risk acceptance or use of another Cloudflare account does not substitute for required network-safety evidence.
+
+## Quality and residual risk
+
+Fixture content exercises a heading, code block, table, note, and list. These are synthetic positive controls only. Live Markdown quality for headings, code-language annotations, tables, links, lists, warning/note fidelity, and navigation noise is **NOT_OBSERVED**; the source page's actual structures and fidelity were not compared.
+
+The ZIP is generated in local Node memory using uncompressed entries and a fixed DOS timestamp. It is not a Worker benchmark. This implementation is intentionally capped at 20 documents, 8 MiB bundle entries before ZIP, and 20 MiB expanded ZIP content. The R2 download handler checks the Access-provided identity and owner email, but its Cloudflare routing, R2 binding, cache policy, and alternate-origin bypass resistance are not deployed or verified.
+
+## Owner approval needed to continue live proof
+
+1. Verify actual Workers plan, current Browser Run usage/quota, and any `render:false` billing exposure.
+2. Establish, with provider guarantees and appropriate evidence, managed crawl DNS/redirect/subresource/egress isolation for the approved target; risk acceptance or account substitution is insufficient.
+3. Authorize a Cloudflare API token with minimum read-only preflight and Browser Run create/read permissions through an approved secret mechanism. Do not send credentials in chat, Git, or logs.
+4. Separately authorize any R2 bucket/Worker creation or changes, secret/binding configuration, deployment, one crawl submission, and browser download test. None of those actions is included in this correction.

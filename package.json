@@ -1,0 +1,9 @@
+{
+  "name": "scribe-phase1-feasibility",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "bundle:fixture": "node --experimental-strip-types src/phase1/fixture-cli.ts"
+  }
+}

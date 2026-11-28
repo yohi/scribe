@@ -6,7 +6,9 @@ Scribe acquires, normalizes, synchronizes and distributes external documentation
 
 外部技術文書をURLから収集し、Markdownに変換し、指定日時に自動更新する独立したOSSを目指す。最新版と固定Snapshotを人間・AIの双方に提供する。
 
-**Status: design proposal, not implemented.** No hosted service, supported runtime, or cost guarantee is established yet.
+**Status: Phase 1 offline feasibility harness implemented; not an MVP.** No hosted service, production runtime, or cost guarantee is established.
+
+Phase 1 feasibility harness (fixture-only result): [docs/PHASE1_RESULTS.md](docs/PHASE1_RESULTS.md). This does not change the product/MVP status.
 
 ## Product scope
 
