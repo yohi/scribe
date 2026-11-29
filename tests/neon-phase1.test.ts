@@ -395,6 +395,39 @@ test("Markdown sanitizer preserves the syntax of ordinary links", () => {
   );
 });
 
+test("Markdown sanitizer detects unsafe destinations containing square brackets", () => {
+  const bracketedDestinations = [
+    "[click](javascript:alert([1]))",
+    "[click](<javascript:alert([1])>)",
+  ];
+  for (const markdown of bracketedDestinations) {
+    assert.doesNotMatch(sanitizeFetchedMarkdown(markdown), /javascript:/i);
+  }
+  assert.equal(
+    sanitizeFetchedMarkdown("[safe](https://example.com/a[b])"),
+    "[safe](https://example.com/a[b])",
+  );
+  assert.equal(
+    sanitizeFetchedMarkdown("[safe](<https://example.com/a[b]>)"),
+    "[safe](<https://example.com/a[b]>)",
+  );
+
+  const convertedHtml = convertHtmlToMarkdown(
+    '<a href="javascript:alert([1])">click</a>',
+  );
+  assert.doesNotMatch(convertedHtml, /javascript:/i);
+});
+
+test("Markdown sanitizer scans inside accepted candidates for nested unsafe links", () => {
+  const nestedCandidates = [
+    '[outer [inner](https://example.com)](https://example.com "[xss](javascript:alert(1))")',
+    "[a](https://example.com ([xss](javascript:alert(1))))",
+  ];
+  for (const markdown of nestedCandidates) {
+    assert.doesNotMatch(sanitizeFetchedMarkdown(markdown), /javascript:/i);
+  }
+});
+
 test("PostgreSQL approval uses a hashed capability and conditional consume-once update", async () => {
   const calls: Array<{ sql: string; values: readonly unknown[] }> = [];
   const db: SqlExecutor = {

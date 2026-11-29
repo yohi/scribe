@@ -112,12 +112,13 @@ export function sanitizeFetchedMarkdown(markdown: string): string {
 }
 
 function removeUnsafeMarkdownLinks(markdown: string): string {
-  return transformMarkdownLinks(markdown, () => {});
+  return transformMarkdownLinks(markdown, () => {}, true);
 }
 
 function transformMarkdownLinks(
   markdown: string,
   onLink: (destination: string, isImage: boolean) => void,
+  scanAcceptedLinkContents = false,
 ): string {
   const bracketStack: Array<{ start: number; isImage: boolean }> = [];
   const links: MarkdownLinkNode[] = [];
@@ -150,9 +151,11 @@ function transformMarkdownLinks(
           };
           links.push(link);
           onLink(parsed.destination, opening.isImage);
-          index = parsed.end - 1;
-          precedingBackslashes = 0;
-          continue;
+          if (!scanAcceptedLinkContents) {
+            index = parsed.end - 1;
+            precedingBackslashes = 0;
+            continue;
+          }
         }
         // A malformed outer link must not hide a valid link in its destination or title.
         // The for-loop increment then resumes immediately after the opening parenthesis.
@@ -171,7 +174,7 @@ function transformMarkdownLinks(
   for (const link of links) {
     while (parents.length > 0) {
       const parent = parents[parents.length - 1]!;
-      if (link.bracketStart > parent.bracketStart && link.end <= parent.closeBracket) break;
+      if (link.bracketStart > parent.bracketStart && link.end <= parent.end) break;
       parents.pop();
     }
     if (parents.length > 0) parents[parents.length - 1]!.children.push(link);
@@ -189,7 +192,8 @@ function transformMarkdownLinks(
       if (hasUnsafeLinkScheme(link.destination)) {
         output.push(label);
       } else {
-        output.push(`${link.isImage ? "!" : ""}[${label}]${markdown.slice(link.closeBracket + 1, link.end)}`);
+        const suffix = renderRange(link.closeBracket + 1, link.end, link.children);
+        output.push(`${link.isImage ? "!" : ""}[${label}]${suffix}`);
       }
       cursor = link.end;
     }
@@ -212,9 +216,6 @@ function parseInlineLinkDestination(
   if (markdown[index] === "<") {
     const start = ++index;
     while (index < markdown.length && markdown[index] !== ">") {
-      if (markdown[index] === "[" || markdown[index] === "]") {
-        return { destination: null, end: index };
-      }
       if (markdown[index] === "\\" && index + 1 < markdown.length) index += 1;
       index += 1;
     }
@@ -226,9 +227,6 @@ function parseInlineLinkDestination(
     let parentheses = 0;
     while (index < markdown.length) {
       const char = markdown[index]!;
-      if (char === "[" || char === "]") {
-        return { destination: null, end: index };
-      }
       if (char === "\\" && index + 1 < markdown.length) {
         index += 2;
         continue;
