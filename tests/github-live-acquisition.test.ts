@@ -126,6 +126,28 @@ function makeSource(): GitHubDocumentSourceResult {
   };
 }
 
+function makeAcquisition(
+  source: GitHubDocumentSourceResult,
+  hooks: { onPut?: () => void; onComplete?: () => void } = {},
+) {
+  return createGitHubDocumentAcquisition({
+    jobs: {
+      async create() {},
+      async markRunning() {},
+      async markComplete() { hooks.onComplete?.(); },
+      async markFailed() {},
+      async get() { return null; },
+    },
+    authorize: () => ({ async consumeOnce() {} }),
+    createProvider: () => ({ async acquire() { return source; } }),
+    reserveJobRow: async () => {},
+    storage: {
+      async put() { hooks.onPut?.(); },
+      async get() { return null; },
+    },
+  });
+}
+
 test("GitHub approval binds the fixed provider/repository/commit/file set and is consumed once", async () => {
   const db = new MemorySql();
   const issued = await issueGitHubDocumentApproval(db, {
@@ -198,64 +220,21 @@ test("invalid GitHub approval is consumed/rejected before reserving or creating 
   assert.deepEqual(events, ["approval-consume"]);
 });
 
-test("coordinator rejects a forged non-MIT license before any artifact write", async () => {
+test("coordinator rejects an altered but otherwise valid MIT license before any artifact write", async () => {
   const source = makeSource();
-  const badLicense = new TextEncoder().encode("MIT License\nCopyright (c) 2025 opencode\nNo grant text.\n");
+  const badLicense = new TextEncoder().encode(
+    source.license.content.replace("Copyright (c) 2025 opencode", "Copyright (c) 2025 opencode altered"),
+  );
   source.license.content = new TextDecoder().decode(badLicense);
   source.license.sourceBytes = badLicense;
   source.license.sha256 = createHash("sha256").update(badLicense).digest("hex");
-  let putCalled = false;
-  const acquisition = createGitHubDocumentAcquisition({
-    jobs: {
-      async create() {},
-      async markRunning() {},
-      async markComplete() {},
-      async markFailed() {},
-      async get() { return null; },
-    },
-    authorize: () => ({ async consumeOnce() {} }),
-    createProvider: () => ({ async acquire() { return source; } }),
-    reserveJobRow: async () => {},
-    storage: {
-      async put() { putCalled = true; },
-      async get() { return null; },
-    },
-  });
-  const result = await acquisition.acquire("one-time-github-token");
-  assert.equal(result.status, "failed");
-  assert.equal(putCalled, false);
-});
-
-test("coordinator rejects an altered but otherwise valid MIT license before any artifact write", async () => {
-  const source = makeSource();
-  const alteredLicense = new TextEncoder().encode(
-    source.license.content.replace("Copyright (c) 2025 opencode", "Copyright (c) 2025 opencode altered"),
-  );
-  source.license.content = new TextDecoder().decode(alteredLicense);
-  source.license.sourceBytes = alteredLicense;
-  source.license.sha256 = createHash("sha256").update(alteredLicense).digest("hex");
   source.license.gitBlobSha1 = createHash("sha1")
-    .update(Buffer.from(`blob ${alteredLicense.byteLength}\0`))
-    .update(alteredLicense)
+    .update(Buffer.from(`blob ${badLicense.byteLength}\0`))
+    .update(badLicense)
     .digest("hex");
   let putCalled = false;
-  const acquisition = createGitHubDocumentAcquisition({
-    jobs: {
-      async create() {},
-      async markRunning() {},
-      async markComplete() {},
-      async markFailed() {},
-      async get() { return null; },
-    },
-    authorize: () => ({ async consumeOnce() {} }),
-    createProvider: () => ({ async acquire() { return source; } }),
-    reserveJobRow: async () => {},
-    storage: {
-      async put() { putCalled = true; },
-      async get() { return null; },
-    },
-  });
-  const result = await acquisition.acquire("one-time-github-token");
+  const result = await makeAcquisition(source, { onPut: () => { putCalled = true; } })
+    .acquire("one-time-github-token");
   assert.equal(result.status, "failed");
   assert.equal(putCalled, false);
 });
@@ -266,23 +245,10 @@ test("coordinator does not publish an artifact when none of the fixed documents 
   source.failures = GITHUB_DOCUMENT_PATHS.map((path) => ({ path, reason: "not_found" }));
   source.coverage = "partial";
   let putCalled = false;
-  const acquisition = createGitHubDocumentAcquisition({
-    jobs: {
-      async create() {},
-      async markRunning() {},
-      async markComplete() { throw new Error("must not mark an empty acquisition complete"); },
-      async markFailed() {},
-      async get() { return null; },
-    },
-    authorize: () => ({ async consumeOnce() {} }),
-    createProvider: () => ({ async acquire() { return source; } }),
-    reserveJobRow: async () => {},
-    storage: {
-      async put() { putCalled = true; },
-      async get() { return null; },
-    },
-  });
-  const result = await acquisition.acquire("one-time-github-token");
+  const result = await makeAcquisition(source, {
+    onPut: () => { putCalled = true; },
+    onComplete: () => { throw new Error("must not mark an empty acquisition complete"); },
+  }).acquire("one-time-github-token");
   assert.equal(result.status, "failed");
   assert.equal(putCalled, false);
 });
@@ -295,23 +261,10 @@ test("coordinator rejects a blank document before publishing or completing its J
     .digest("hex");
   let putCalled = false;
   let completeCalled = false;
-  const acquisition = createGitHubDocumentAcquisition({
-    jobs: {
-      async create() {},
-      async markRunning() {},
-      async markComplete() { completeCalled = true; },
-      async markFailed() {},
-      async get() { return null; },
-    },
-    authorize: () => ({ async consumeOnce() {} }),
-    createProvider: () => ({ async acquire() { return source; } }),
-    reserveJobRow: async () => {},
-    storage: {
-      async put() { putCalled = true; },
-      async get() { return null; },
-    },
-  });
-  const result = await acquisition.acquire("one-time-github-token");
+  const result = await makeAcquisition(source, {
+    onPut: () => { putCalled = true; },
+    onComplete: () => { completeCalled = true; },
+  }).acquire("one-time-github-token");
   assert.equal(result.status, "failed");
   assert.equal(putCalled, false);
   assert.equal(completeCalled, false);
@@ -321,23 +274,8 @@ test("coordinator verifies the Git blob identity separately from source SHA-256"
   const source = makeSource();
   source.documents[0]!.gitBlobSha1 = "d".repeat(40);
   let putCalled = false;
-  const acquisition = createGitHubDocumentAcquisition({
-    jobs: {
-      async create() {},
-      async markRunning() {},
-      async markComplete() {},
-      async markFailed() {},
-      async get() { return null; },
-    },
-    authorize: () => ({ async consumeOnce() {} }),
-    createProvider: () => ({ async acquire() { return source; } }),
-    reserveJobRow: async () => {},
-    storage: {
-      async put() { putCalled = true; },
-      async get() { return null; },
-    },
-  });
-  const result = await acquisition.acquire("one-time-github-token");
+  const result = await makeAcquisition(source, { onPut: () => { putCalled = true; } })
+    .acquire("one-time-github-token");
   assert.equal(result.status, "failed");
   assert.equal(putCalled, false);
 });

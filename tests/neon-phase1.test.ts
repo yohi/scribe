@@ -187,12 +187,21 @@ test("redirects are manual, re-resolved, and rejected when leaving the approved 
 test("robots policy is fetched from the fixed origin and disallowed documents are never requested", async () => {
   const requests: string[] = [];
   let reserved = 0;
+  const nullCharacter = String.fromCharCode(0);
   const { transport } = transportFor(async (url) => {
     requests.push(url.href);
     if (url.href === "https://opencode.ai/robots.txt") {
-      return response(url.href, "User-agent: *\nDisallow: /docs/private/\n", "text/plain");
+      return response(
+        url.href,
+        `User-agent: * # inline comment\nDisallow: /docs/private/ # private\nDisallow: /docs/${nullCharacter}secret\nDisallow: /docs/exact$\n`,
+        "text/plain",
+      );
     }
-    return response(url.href, `<h1>Docs</h1><a href="${rootUrl}private/secret/">secret</a>`, "text/html");
+    return response(
+      url.href,
+      `<h1>Docs</h1><a href="${rootUrl}private/secret/">secret</a><a href="${rootUrl}visible-secret/">visible</a><a href="${rootUrl}exact">exact</a><a href="${rootUrl}exact/child">child</a>`,
+      "text/html",
+    );
   });
   const provider = new GuardedHttpProvider({
     transport,
@@ -203,10 +212,17 @@ test("robots policy is fetched from the fixed origin and disallowed documents ar
     reserveHttpsRequest: async () => { reserved += 1; },
   });
   const result = await acquirePages(provider, rootUrl, 5, { maxPolls: 1 });
-  assert.deepEqual(requests, ["https://opencode.ai/robots.txt", rootUrl]);
+  assert.deepEqual(requests, [
+    "https://opencode.ai/robots.txt",
+    rootUrl,
+    `${rootUrl}visible-secret/`,
+    `${rootUrl}exact/child`,
+  ]);
   assert.equal(reserved, requests.length);
-  assert.equal(result.pages.length, 1);
+  assert.equal(result.pages.length, 3);
   assert.equal(result.pages[0].sourceUrl, rootUrl);
+  assert.equal(result.pages[1].sourceUrl, `${rootUrl}visible-secret/`);
+  assert.equal(result.pages[2].sourceUrl, `${rootUrl}exact/child`);
 });
 
 test("HTTPS budget reservation failure prevents the next DNS lookup and HTTP request", async () => {

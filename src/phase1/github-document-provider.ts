@@ -275,7 +275,7 @@ function hasMdxOnlySyntax(source: string): boolean {
 }
 
 function assertNoConflictingRightsNotice(path: string, source: string): void {
-  const frontmatter = /^---\s*\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(source)?.[1] ?? "";
+  const frontmatter = extractFrontmatter(source);
   const declaredLicense = /^(?:license|spdx-license-identifier)\s*:\s*["']?([^"'\r\n]+)/im.exec(frontmatter)?.[1]?.trim();
   const spdxNotice = /SPDX-License-Identifier\s*:\s*([A-Za-z0-9.+-]+)/i.exec(source)?.[1];
   const copyrightLines = source.split(/\r?\n/).slice(0, 30).filter((line) => /\bcopyright\b/i.test(line));
@@ -285,6 +285,14 @@ function assertNoConflictingRightsNotice(path: string, source: string): void {
     copyrightLines.some((line) => !/opencode/i.test(line))) {
     throw new Error(`${path}: explicit conflicting or third-party rights notice; acquisition stopped`);
   }
+}
+
+function extractFrontmatter(source: string): string {
+  const lines = source.split(/\r?\n/);
+  const opening = lines[0];
+  if (!opening?.startsWith("---") || opening.slice(3).trim()) return "";
+  const closingIndex = lines.indexOf("---", 1);
+  return closingIndex < 0 ? "" : lines.slice(1, closingIndex).join("\n");
 }
 
 function sourceUrl(path: string): string {

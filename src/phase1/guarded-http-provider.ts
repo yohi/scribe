@@ -22,6 +22,7 @@ export const MAX_CRAWL_JOB_DURATION_MS = 5 * 60 * 1_000;
 const MAX_REDIRECTS = 5;
 const ROBOTS_URL = "https://opencode.ai/robots.txt";
 const MAX_ROBOTS_BYTES = 64 * 1024;
+const REGEX_META_CHARACTERS = new Set([".", "+", "?", "^", "$", "{", "}", "(", ")", "|", "[", "]", "\\"]);
 const DENY_CONSUME_ONCE: ConsumeOnceAuthorization = {
   consumeOnce: async () => {
     throw new Error("live acquisition blocked: no persistent consume-once authorization is configured");
@@ -385,7 +386,8 @@ function parseRobotsRules(contents: string): RobotsRule[] {
   let group: { agents: string[]; rules: RobotsRule[] } = { agents: [], rules: [] };
   let hasDirective = false;
   for (const rawLine of contents.split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, "").trim();
+    const commentStart = rawLine.indexOf("#");
+    const line = (commentStart < 0 ? rawLine : rawLine.slice(0, commentStart)).trim();
     if (!line) continue;
     const separator = line.indexOf(":");
     if (separator < 1) throw new Error("robots.txt contains a malformed directive");
@@ -417,11 +419,14 @@ function robotsAllows(rules: readonly RobotsRule[], path: string): boolean {
   let selectedSpecificity = -1;
   for (const rule of rules) {
     const anchored = rule.path.endsWith("$");
-    const pattern = rule.path.replace(/\*/g, "\u0000").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-      .replace(/\u0000/g, ".*");
+    const rulePath = anchored ? rule.path.slice(0, -1) : rule.path;
+    const pattern = [...rulePath].map((character) => {
+      if (character === "*") return ".*";
+      return REGEX_META_CHARACTERS.has(character) ? `\\${character}` : character;
+    }).join("");
     const expression = new RegExp(`^${pattern}${anchored ? "$" : ""}`);
     if (!expression.test(path)) continue;
-    const specificity = rule.path.replace(/[*$]/g, "").length;
+    const specificity = [...rulePath].filter((character) => character !== "*").length;
     if (specificity > selectedSpecificity ||
       (specificity === selectedSpecificity && rule.allow)) {
       selected = rule;

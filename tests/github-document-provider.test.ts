@@ -118,6 +118,20 @@ test("provider rejects an altered but otherwise valid MIT license before request
   assert.deepEqual(requests, [sourceUrl(GITHUB_LICENSE_PATH)]);
 });
 
+test("provider inspects unterminated frontmatter without quadratic backtracking", async () => {
+  const longFrontmatter = `---\n${"\n".repeat(200_000)}x`;
+  const contents = new Map([
+    [GITHUB_LICENSE_PATH, licenseText],
+    [GITHUB_DOCUMENT_PATHS[0]!, longFrontmatter],
+    ...GITHUB_DOCUMENT_PATHS.slice(1).map((path) => [path, `# ${path}\n`] as const),
+  ]);
+  const { provider } = makeProvider({ contents });
+  const startedAt = performance.now();
+  const result = await provider.acquire();
+  assert.equal(result.documents.length, GITHUB_DOCUMENT_PATHS.length);
+  assert.ok(performance.now() - startedAt < 1_000, "bounded document inspection took over one second");
+});
+
 test("missing or non-MIT license stops before any document request", async () => {
   for (const invalidLicense of ["", "Apache License\nCopyright (c) 2025 opencode\n"]) {
     const contents = new Map([[GITHUB_LICENSE_PATH, invalidLicense]]);
