@@ -20,6 +20,8 @@ import { canonicalPageUrl, validateScopedUrl } from "./url.ts";
 
 export const MAX_CRAWL_JOB_DURATION_MS = 5 * 60 * 1_000;
 const MAX_REDIRECTS = 5;
+const ROBOTS_URL = "https://opencode.ai/robots.txt";
+const MAX_ROBOTS_BYTES = 64 * 1024;
 const DENY_CONSUME_ONCE: ConsumeOnceAuthorization = {
   consumeOnce: async () => {
     throw new Error("live acquisition blocked: no persistent consume-once authorization is configured");
@@ -50,6 +52,8 @@ export interface GuardedHttpProviderOptions {
   preflight?: LiveAuthorization;
   runtimeSafetyVerified?: boolean;
   consumeOnce?: ConsumeOnceAuthorization;
+  respectRobots?: boolean;
+  reserveHttpsRequest?: () => Promise<unknown>;
   jobTimeoutMs?: number;
   maxResponseBytes?: number;
 }
@@ -72,17 +76,32 @@ class CrawlJobDeadlineError extends Error {
   }
 }
 
+class HttpsRequestBudgetError extends Error {
+  constructor() {
+    super("runtime HTTPS request budget reservation failed");
+    this.name = "HttpsRequestBudgetError";
+  }
+}
+
+interface RobotsRule {
+  allow: boolean;
+  path: string;
+}
+
 export class GuardedHttpProvider implements CrawlProvider {
   readonly name = "guarded-http";
   private readonly transport: GuardedHttpTransport;
   private readonly preflight: LiveAuthorization;
   private readonly runtimeSafetyVerified: boolean;
   private readonly consumeOnce: ConsumeOnceAuthorization;
+  private readonly respectRobots: boolean;
+  private readonly reserveHttpsRequest?: () => Promise<unknown>;
   private readonly jobTimeoutMs: number;
   private readonly maxResponseBytes: number;
   private hasSubmitted = false;
   private jobId?: string;
   private result?: CompletedJob;
+  private robotsRules: RobotsRule[] = [];
 
   constructor(options: GuardedHttpProviderOptions = {}) {
     this.transport = options.transport ?? new NodePinnedHttpsTransport();
@@ -94,6 +113,8 @@ export class GuardedHttpProvider implements CrawlProvider {
     };
     this.runtimeSafetyVerified = options.runtimeSafetyVerified ?? false;
     this.consumeOnce = options.consumeOnce ?? DENY_CONSUME_ONCE;
+    this.respectRobots = options.respectRobots ?? false;
+    this.reserveHttpsRequest = options.reserveHttpsRequest;
     this.jobTimeoutMs = options.jobTimeoutMs ?? MAX_CRAWL_JOB_DURATION_MS;
     this.maxResponseBytes = options.maxResponseBytes ?? MAX_PROVIDER_RESPONSE_BYTES;
     if (!Number.isInteger(this.jobTimeoutMs) || this.jobTimeoutMs < 1 ||
@@ -155,6 +176,7 @@ export class GuardedHttpProvider implements CrawlProvider {
 
   private async runBoundedCrawl(request: CrawlRequest): Promise<CompletedJob> {
     const startedAt = Date.now();
+    this.robotsRules = this.respectRobots ? await this.fetchRobotsPolicy(startedAt) : [];
     const queue: QueuedUrl[] = [{ url: canonicalPageUrl(request.url), depth: 0 }];
     const discovered = new Set([canonicalPageUrl(request.url)]);
     const records: CrawlRecord[] = [];
@@ -205,7 +227,7 @@ export class GuardedHttpProvider implements CrawlProvider {
           }
         }
       } catch (error) {
-        if (error instanceof CrawlJobDeadlineError) throw error;
+        if (error instanceof CrawlJobDeadlineError || error instanceof HttpsRequestBudgetError) throw error;
         records.push({
           url: current.url,
           status: "errored",
@@ -235,49 +257,10 @@ export class GuardedHttpProvider implements CrawlProvider {
 
       const target = new URL(current);
       if (target.protocol !== "https:") throw new Error("only HTTPS acquisition is allowed");
-      const remainingJobMs = this.jobTimeoutMs - (Date.now() - startedAt);
-      if (remainingJobMs <= 0) throw new CrawlJobDeadlineError();
-      const controller = new AbortController();
-      const deadlineMs = Math.min(PROVIDER_REQUEST_DEADLINE_MS, remainingJobMs);
-      const jobDeadlineControlsRequest = remainingJobMs <= PROVIDER_REQUEST_DEADLINE_MS;
-      const timer = setTimeout(() => controller.abort(), deadlineMs);
-      let pinnedAddress: string;
-      let response: GuardedHttpResponse;
-      try {
-        const addresses = await withAbort(
-          this.transport.resolve(target.hostname),
-          controller.signal,
-        );
-        if (!Array.isArray(addresses) || addresses.length === 0 ||
-          addresses.some((address) => !isPublicAddress(address))) {
-          throw new Error("DNS returned an unsafe, reserved, or invalid destination address");
-        }
-        pinnedAddress = addresses[0]!;
-        response = await withAbort(
-          this.transport.request(target, {
-            pinnedAddress,
-            maxBytes: this.maxResponseBytes,
-            signal: controller.signal,
-          }),
-          controller.signal,
-        );
-      } catch (error) {
-        if (controller.signal.aborted) {
-          if (jobDeadlineControlsRequest) throw new CrawlJobDeadlineError();
-          throw new Error("guarded HTTP request deadline exceeded during DNS resolution or request");
-        }
-        throw error;
-      } finally {
-        clearTimeout(timer);
+      if (this.respectRobots && !robotsAllows(this.robotsRules, target.pathname + target.search)) {
+        throw new Error("robots.txt disallows this document URL");
       }
-
-      if (!sameAddress(response.remoteAddress, pinnedAddress)) {
-        throw new Error("connected peer address did not match the pinned DNS address");
-      }
-      if (!response.tlsAuthorized) throw new Error("TLS certificate or hostname verification failed");
-      if (response.body.byteLength > MAX_PROVIDER_RESPONSE_BYTES) {
-        throw new Error("provider response exceeded byte limit");
-      }
+      const response = await this.requestPinnedHttps(target, startedAt, this.maxResponseBytes);
 
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         if (redirectCount === MAX_REDIRECTS) throw new Error("redirect count exceeded limit");
@@ -327,6 +310,125 @@ export class GuardedHttpProvider implements CrawlProvider {
     }
     throw new Error("redirect count exceeded limit");
   }
+
+  private async fetchRobotsPolicy(startedAt: number): Promise<RobotsRule[]> {
+    const target = new URL(ROBOTS_URL);
+    const response = await this.requestPinnedHttps(target, startedAt, MAX_ROBOTS_BYTES);
+    if (response.status >= 300 && response.status < 400) {
+      throw new Error("robots.txt redirect is not allowed");
+    }
+    if (response.status !== 200) throw new Error("robots.txt policy could not be confirmed");
+    const contentType = response.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+    if (contentType !== "text/plain") throw new Error("robots.txt returned an unsupported content type");
+    return parseRobotsRules(decodeText(response.body));
+  }
+
+  private async requestPinnedHttps(
+    target: URL,
+    startedAt: number,
+    maxBytes: number,
+  ): Promise<GuardedHttpResponse> {
+    const remainingJobMs = this.jobTimeoutMs - (Date.now() - startedAt);
+    if (remainingJobMs <= 0) throw new CrawlJobDeadlineError();
+    if (this.reserveHttpsRequest) {
+      try {
+        await this.reserveHttpsRequest();
+      } catch {
+        throw new HttpsRequestBudgetError();
+      }
+    }
+    const controller = new AbortController();
+    const deadlineMs = Math.min(PROVIDER_REQUEST_DEADLINE_MS, remainingJobMs);
+    const jobDeadlineControlsRequest = remainingJobMs <= PROVIDER_REQUEST_DEADLINE_MS;
+    const timer = setTimeout(() => controller.abort(), deadlineMs);
+    let pinnedAddress: string;
+    let response: GuardedHttpResponse;
+    try {
+      const addresses = await withAbort(
+        this.transport.resolve(target.hostname),
+        controller.signal,
+      );
+      if (!Array.isArray(addresses) || addresses.length === 0 ||
+        addresses.some((address) => !isPublicAddress(address))) {
+        throw new Error("DNS returned an unsafe, reserved, or invalid destination address");
+      }
+      pinnedAddress = addresses[0]!;
+      response = await withAbort(
+        this.transport.request(target, {
+          pinnedAddress,
+          maxBytes,
+          signal: controller.signal,
+        }),
+        controller.signal,
+      );
+    } catch (error) {
+      if (controller.signal.aborted) {
+        if (jobDeadlineControlsRequest) throw new CrawlJobDeadlineError();
+        throw new Error("guarded HTTP request deadline exceeded during DNS resolution or request");
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!sameAddress(response.remoteAddress, pinnedAddress)) {
+      throw new Error("connected peer address did not match the pinned DNS address");
+    }
+    if (!response.tlsAuthorized) throw new Error("TLS certificate or hostname verification failed");
+    if (response.body.byteLength > maxBytes) throw new Error("provider response exceeded byte limit");
+    return response;
+  }
+}
+
+function parseRobotsRules(contents: string): RobotsRule[] {
+  if (contents.length > MAX_ROBOTS_BYTES) throw new Error("robots.txt exceeded byte limit");
+  const groups: Array<{ agents: string[]; rules: RobotsRule[] }> = [];
+  let group: { agents: string[]; rules: RobotsRule[] } = { agents: [], rules: [] };
+  let hasDirective = false;
+  for (const rawLine of contents.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const separator = line.indexOf(":");
+    if (separator < 1) throw new Error("robots.txt contains a malformed directive");
+    const name = line.slice(0, separator).trim().toLowerCase();
+    const value = line.slice(separator + 1).trim();
+    if (name === "user-agent") {
+      if (hasDirective) {
+        groups.push(group);
+        group = { agents: [], rules: [] };
+        hasDirective = false;
+      }
+      if (!value) throw new Error("robots.txt contains an empty user-agent");
+      group.agents.push(value.toLowerCase());
+      continue;
+    }
+    if (name === "allow" || name === "disallow") {
+      if (group.agents.length === 0) throw new Error("robots.txt rule has no user-agent");
+      hasDirective = true;
+      if (value) group.rules.push({ allow: name === "allow", path: value });
+    }
+  }
+  if (group.agents.length > 0) groups.push(group);
+  const matching = groups.filter((item) => item.agents.includes("*"));
+  return matching.flatMap((item) => item.rules);
+}
+
+function robotsAllows(rules: readonly RobotsRule[], path: string): boolean {
+  let selected: RobotsRule | undefined;
+  let selectedSpecificity = -1;
+  for (const rule of rules) {
+    const anchored = rule.path.endsWith("$");
+    const pattern = rule.path.replace(/\*/g, "\u0000").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      .replace(/\u0000/g, ".*");
+    const expression = new RegExp(`^${pattern}${anchored ? "$" : ""}`);
+    if (!expression.test(path)) continue;
+    const specificity = rule.path.replace(/[*$]/g, "").length;
+    if (specificity > selectedSpecificity ||
+      (specificity === selectedSpecificity && rule.allow)) {
+      selected = rule;
+      selectedSpecificity = specificity;
+    }
+  }
+  return selected?.allow ?? true;
 }
 
 function assertJobDeadline(startedAt: number, timeoutMs: number): void {
