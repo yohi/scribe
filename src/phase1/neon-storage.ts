@@ -74,6 +74,8 @@ export class NeonObjectStorage {
     await this.client.send(new PutObjectCommand({
       Bucket: this.bucket,
       Key: key,
+      // Require atomic create-only semantics; never fall back to an unconditional PUT.
+      IfNoneMatch: "*",
       Body: bytes,
       ContentType: contentType,
       CacheControl: "private, no-store",
