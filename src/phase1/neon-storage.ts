@@ -38,6 +38,8 @@ export function createNeonS3Client(environment: NeonStorageEnvironment): S3Clien
     region,
     credentials: { accessKeyId, secretAccessKey },
     forcePathStyle: true,
+    // Never reissue an ambiguous write at SDK level.
+    maxAttempts: 1,
     requestChecksumCalculation: "WHEN_REQUIRED",
   };
   return new S3Client(config);
