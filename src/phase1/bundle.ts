@@ -12,6 +12,31 @@ export interface BundlePage {
   sourceUrl: string;
   finalUrl: string;
   markdown: string;
+  sourcePath?: string;
+  originalSha256?: string;
+  convertedSha256?: string;
+  gitBlobSha1?: string;
+  warnings?: string[];
+}
+
+export interface BundleSourceMetadata {
+  provider: string;
+  repository_url: string;
+  commit_sha: string;
+  source_paths: string[];
+  license: {
+    identity: string;
+    source_path: string;
+    source_url: string;
+    sha256: string;
+    git_blob_sha1: string;
+  };
+  acquired_at: string;
+  success_count: number;
+  failure_count: number;
+  failed_files: Array<{ path: string; reason: string }>;
+  conversion_warnings: string[];
+  coverage: "complete" | "partial";
 }
 
 export interface BundleInput {
@@ -25,6 +50,8 @@ export interface BundleInput {
   warnings: string[];
   failures?: Array<{ url: string; reason: string }>;
   coverage: CollectedCrawl["coverage"];
+  sourceMetadata?: BundleSourceMetadata;
+  supplementalFiles?: ReadonlyMap<string, Uint8Array>;
 }
 
 export interface BuiltBundle {
@@ -103,6 +130,23 @@ export async function buildBundle(input: BundleInput): Promise<BuiltBundle> {
     }
     metadataEstimate += jsonStringUpperBound(failure.url) + jsonStringUpperBound(failure.reason);
   }
+  if (input.sourceMetadata) {
+    validateSourceMetadata(input.sourceMetadata);
+    const encodedMetadata = JSON.stringify(input.sourceMetadata);
+    if (encodedMetadata.length > 16 * 1024) throw new Error("bundle source provenance exceeds metadata limit");
+    metadataEstimate += jsonStringUpperBound(encodedMetadata);
+  }
+  const supplementalFiles = input.supplementalFiles ?? new Map<string, Uint8Array>();
+  if (supplementalFiles.size > 8) throw new Error("bundle supplemental file count exceeds limit");
+  let supplementalBytes = 0;
+  for (const [path, bytes] of supplementalFiles) {
+    if (!isSafeBundlePath(path) || path === "SHA256SUMS" || !path.startsWith("licenses/") ||
+      !(bytes instanceof Uint8Array) || bytes.byteLength > MAX_MARKDOWN_PAGE_BYTES) {
+      throw new Error("bundle supplemental file is invalid");
+    }
+    supplementalBytes += bytes.byteLength;
+    if (supplementalBytes > MAX_MARKDOWN_TOTAL_BYTES) throw new Error("bundle supplemental files exceed byte limit");
+  }
   const normalizedMarkdown: string[] = [];
   for (const record of input.records) {
     if (!record.sourceUrl || !record.finalUrl || record.sourceUrl.length > 2048 || record.finalUrl.length > 2048) {
@@ -149,9 +193,13 @@ export async function buildBundle(input: BundleInput): Promise<BuiltBundle> {
       content_sha256: await sha256(body),
       size_bytes: body.byteLength,
       provider: input.provider,
+      ...(record.sourcePath === undefined ? {} : { source_path: record.sourcePath }),
+      ...(record.originalSha256 === undefined ? {} : { original_sha256: record.originalSha256 }),
+      ...(record.convertedSha256 === undefined ? {} : { converted_sha256: record.convertedSha256 }),
+      ...(record.gitBlobSha1 === undefined ? {} : { git_blob_sha1: record.gitBlobSha1 }),
       converter_version: null,
-      rights_status: "unknown",
-      warnings: [],
+      rights_status: input.sourceMetadata?.license ? input.sourceMetadata.license.identity : "unknown",
+      warnings: record.warnings ?? [],
     });
     combined.push(`<!-- Source: ${sourceUrl} -->\n\n${markdown.trimEnd()}`);
   }
@@ -175,6 +223,7 @@ export async function buildBundle(input: BundleInput): Promise<BuiltBundle> {
     parent_snapshot_id: null,
     created_at: input.createdAt,
     provider: { name: input.provider, config_identity: "phase1-bounded-v1" },
+    ...(input.sourceMetadata === undefined ? {} : { source_metadata: input.sourceMetadata }),
     collection: {
       scope: input.scope,
       max_pages: input.pageLimit,
@@ -211,8 +260,12 @@ export async function buildBundle(input: BundleInput): Promise<BuiltBundle> {
     failures,
     warnings: input.warnings,
   };
+  for (const [path, bytes] of supplementalFiles) {
+    if (files.has(path)) throw new Error("bundle supplemental file collides with a generated file");
+    files.set(path, new Uint8Array(bytes));
+  }
   files.set("manifest.json", encoder.encode(`${JSON.stringify(manifest, null, 2)}\n`));
-  files.set("README.md", encoder.encode(`# Scribe Document Bundle\n\nSnapshot: \`${input.snapshotIdentity}\`\n\nSource: ${input.sourceUrl}\n\nCoverage: **${coverageStatus}** — ${coverage.explanation}\n\nRights status: unknown; bundle is private and not cleared for redistribution.\n`));
+  files.set("README.md", encoder.encode(`# Scribe Document Bundle\n\nSnapshot: \`${input.snapshotIdentity}\`\n\nSource: ${input.sourceUrl}\n\nCoverage: **${coverageStatus}** — ${coverage.explanation}\n\nRights status: ${input.sourceMetadata?.license ? `${input.sourceMetadata.license.identity} license included in licenses/.` : "unknown; bundle is private and not cleared for redistribution."}\n`));
   files.set("combined.md", encoder.encode(`${combined.join("\n\n---\n\n")}\n`));
   files.set("changes.json", encoder.encode(`${JSON.stringify({
     schema_version: "1.0",
@@ -233,6 +286,32 @@ export async function buildBundle(input: BundleInput): Promise<BuiltBundle> {
   if (sizeBytes > MAX_BUNDLE_BYTES) throw new Error("bundle exceeds byte limit");
   const sha256sum = await sha256(await concatenate(entries.map(([, bytes]) => bytes)));
   return { files, sizeBytes, sha256: sha256sum };
+}
+
+function validateSourceMetadata(metadata: BundleSourceMetadata): void {
+  if (metadata.provider !== "github-document" || metadata.repository_url !== "https://github.com/anomalyco/opencode" ||
+    !/^[a-f0-9]{40}$/.test(metadata.commit_sha) || metadata.source_paths.length > 6 ||
+    metadata.source_paths.some((path) => !path.startsWith("services/site/src/docs/content/") || path.length > 256) ||
+    metadata.license.identity !== "MIT" || metadata.license.source_path !== "LICENSE" ||
+    metadata.license.source_url.length > 2048 || !/^[a-f0-9]{64}$/.test(metadata.license.sha256) ||
+    !/^[a-f0-9]{40}$/.test(metadata.license.git_blob_sha1) ||
+    !Number.isFinite(Date.parse(metadata.acquired_at)) ||
+    !Number.isSafeInteger(metadata.success_count) || metadata.success_count < 0 ||
+    !Number.isSafeInteger(metadata.failure_count) || metadata.failure_count < 0 ||
+    metadata.failed_files.length !== metadata.failure_count ||
+    metadata.failed_files.length > 5 || metadata.conversion_warnings.length > 5 ||
+    !["complete", "partial"].includes(metadata.coverage)) {
+    throw new Error("bundle GitHub source provenance is invalid");
+  }
+  for (const failure of metadata.failed_files) {
+    if (!failure.path.startsWith("services/site/src/docs/content/") || failure.path.length > 256 ||
+      !failure.reason || failure.reason.length > 512) {
+      throw new Error("bundle GitHub source failure metadata is invalid");
+    }
+  }
+  for (const warning of metadata.conversion_warnings) {
+    if (warning.length > 1024) throw new Error("bundle conversion warning exceeds limit");
+  }
 }
 
 export async function verifyBundle(files: Map<string, Uint8Array>): Promise<boolean> {

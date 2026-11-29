@@ -184,6 +184,76 @@ test("redirects are manual, re-resolved, and rejected when leaving the approved 
   assert.equal(calls.length, 1);
 });
 
+test("robots policy is fetched from the fixed origin and disallowed documents are never requested", async () => {
+  const requests: string[] = [];
+  let reserved = 0;
+  const nullCharacter = String.fromCharCode(0);
+  const { transport } = transportFor(async (url) => {
+    requests.push(url.href);
+    if (url.href === "https://opencode.ai/robots.txt") {
+      return response(
+        url.href,
+        `User-agent: * # inline comment\nDisallow: /docs/private/ # private\nDisallow: /docs/${nullCharacter}secret\nDisallow: /docs/exact$\n`,
+        "text/plain",
+      );
+    }
+    return response(
+      url.href,
+      `<h1>Docs</h1><a href="${rootUrl}private/secret/">secret</a><a href="${rootUrl}visible-secret/">visible</a><a href="${rootUrl}exact">exact</a><a href="${rootUrl}exact/child">child</a>`,
+      "text/html",
+    );
+  });
+  const provider = new GuardedHttpProvider({
+    transport,
+    preflight: enabledForOfflineTests,
+    runtimeSafetyVerified: true,
+    consumeOnce: { consumeOnce: async () => {} },
+    respectRobots: true,
+    reserveHttpsRequest: async () => { reserved += 1; },
+  });
+  const result = await acquirePages(provider, rootUrl, 5, { maxPolls: 1 });
+  assert.deepEqual(requests, [
+    "https://opencode.ai/robots.txt",
+    rootUrl,
+    `${rootUrl}visible-secret/`,
+    `${rootUrl}exact/child`,
+  ]);
+  assert.equal(reserved, requests.length);
+  assert.equal(result.pages.length, 3);
+  assert.equal(result.pages[0].sourceUrl, rootUrl);
+  assert.equal(result.pages[1].sourceUrl, `${rootUrl}visible-secret/`);
+  assert.equal(result.pages[2].sourceUrl, `${rootUrl}exact/child`);
+});
+
+test("HTTPS budget reservation failure prevents the next DNS lookup and HTTP request", async () => {
+  let reservations = 0;
+  const network: string[] = [];
+  const transport: GuardedHttpTransport = {
+    resolve: async (hostname) => {
+      network.push(`DNS:${hostname}`);
+      return ["8.8.8.8"];
+    },
+    request: async (url) => {
+      network.push(`HTTPS:${url.href}`);
+      return response(url.href, "User-agent: *\n", "text/plain");
+    },
+  };
+  const provider = new GuardedHttpProvider({
+    transport,
+    preflight: enabledForOfflineTests,
+    runtimeSafetyVerified: true,
+    consumeOnce: { consumeOnce: async () => {} },
+    respectRobots: true,
+    reserveHttpsRequest: async () => {
+      reservations += 1;
+      if (reservations === 2) throw new Error("runtime HTTPS budget exhausted");
+    },
+  });
+  await assert.rejects(acquirePages(provider, rootUrl, 5, { maxPolls: 1 }), /budget reservation failed/i);
+  assert.equal(reservations, 2);
+  assert.deepEqual(network, ["DNS:opencode.ai", "HTTPS:https://opencode.ai/robots.txt"]);
+});
+
 test("partial-content responses are recorded as failed, not complete pages", async () => {
   const { transport } = transportFor(async (url) => response(url.href, "# Partial", undefined, {
     status: 206,
@@ -625,6 +695,10 @@ test("Scribe Function entrypoint protects every fixed route and excludes crawl",
     ["POST", "/probe/storage"],
     ["POST", "/probe/fixture"],
     ["GET", "/artifact/fixture.zip"],
+    ["POST", "/pilot/opencode/acquire"],
+    ["GET", "/pilot/opencode/bundle.zip"],
+    ["POST", "/pilot/opencode/github/acquire"],
+    ["GET", "/pilot/opencode/github/bundle.zip"],
   ];
 
   for (const [method, path] of routes) {
@@ -696,6 +770,89 @@ test("Scribe probe dispatcher uses fixed probes and serves only the fixed fixtur
     downloadFixture: async () => null,
   });
   assert.equal((await missing(new Request("https://function.invalid/artifact/fixture.zip"))).status, 404);
+});
+
+test("Web acquisition remains disabled while fixed GitHub routes require auth and serve only completed ZIPs", async () => {
+  const calls: string[] = [];
+  const artifact = new Uint8Array([7, 8, 9]);
+  const dispatcher = createScribePhase1Dispatcher({
+    runtime: async () => ({}),
+    postgres: async () => ({}),
+    storage: async () => ({}),
+    fixture: async () => ({}),
+    downloadFixture: async () => null,
+    githubAcquisition: {
+      acquire: async (token: string) => {
+        calls.push(`acquire:${token}`);
+        return { status: "complete", job_id: "phase1e-opencode-github" };
+      },
+      getCompletedArtifact: async () => {
+        calls.push("artifact");
+        return artifact;
+      },
+    },
+  });
+  const invalidBody = await dispatcher(new Request("https://function.invalid/pilot/opencode/acquire", {
+    method: "POST",
+    headers: { "x-scribe-github-authorization": "owner-approved-token" },
+    body: JSON.stringify({ url: rootUrl, pageLimit: 20 }),
+  }));
+  assert.equal(invalidBody.status, 410);
+  assert.deepEqual(calls, []);
+
+  const githubInvalidBody = await dispatcher(new Request("https://function.invalid/pilot/opencode/github/acquire", {
+    method: "POST",
+    headers: { "x-scribe-github-authorization": "owner-approved-token" },
+    body: JSON.stringify({ repository: "attacker/repo", commit: "main" }),
+  }));
+  assert.equal(githubInvalidBody.status, 400);
+  assert.deepEqual(calls, []);
+
+  const noApproval = await dispatcher(new Request("https://function.invalid/pilot/opencode/github/acquire", {
+    method: "POST",
+  }));
+  assert.equal(noApproval.status, 401);
+
+  const acquired = await dispatcher(new Request("https://function.invalid/pilot/opencode/github/acquire", {
+    method: "POST",
+    headers: { "x-scribe-github-authorization": "owner-approved-token" },
+  }));
+  assert.equal(acquired.status, 200);
+  assert.deepEqual(await acquired.json(), { status: "complete", job_id: "phase1e-opencode-github" });
+  assert.deepEqual(calls, ["acquire:owner-approved-token"]);
+
+  const probeToken = "p".repeat(32);
+  const handler = createScribePhase1Handler(probeToken, dispatcher);
+  const unauthenticated = await handler(new Request("https://function.invalid/pilot/opencode/github/bundle.zip"));
+  assert.equal(unauthenticated.status, 401);
+  const authenticated = await handler(new Request("https://function.invalid/pilot/opencode/github/bundle.zip", {
+    headers: { authorization: `Bearer ${probeToken}` },
+  }));
+  assert.equal(authenticated.status, 200);
+  assert.equal(authenticated.headers.get("cache-control"), "no-store");
+
+  const download = await dispatcher(new Request("https://function.invalid/pilot/opencode/github/bundle.zip"));
+  assert.equal(download.status, 200);
+  assert.equal(download.headers.get("content-type"), "application/zip");
+  assert.equal(download.headers.get("content-disposition"), 'attachment; filename="scribe-opencode-github-phase1e.zip"');
+  assert.deepEqual(new Uint8Array(await download.arrayBuffer()), artifact);
+
+  const unavailable = createScribePhase1Dispatcher({
+    runtime: async () => ({}),
+    postgres: async () => ({}),
+    storage: async () => ({}),
+    fixture: async () => ({}),
+    downloadFixture: async () => null,
+    githubAcquisition: {
+      acquire: async () => ({ status: "failed" }),
+      getCompletedArtifact: async () => null,
+    },
+  });
+  const denied = await unavailable(new Request("https://function.invalid/pilot/opencode/github/bundle.zip"));
+  assert.equal(denied.status, 404);
+  assert.equal((await unavailable(new Request("https://function.invalid/pilot/opencode/acquire", {
+    method: "POST",
+  }))).status, 410);
 });
 
 test("runtime safety probe pins one fixed public HTTPS request and rejects unsafe DNS before connect", async () => {
