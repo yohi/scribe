@@ -11,6 +11,13 @@ import { convertHtmlToMarkdown, extractPageLinks, sanitizeFetchedMarkdown } from
 import { createNeonFunctionHandler } from "../src/phase1/neon-function.ts";
 import { createNeonS3Client, NeonObjectStorage } from "../src/phase1/neon-storage.ts";
 import {
+  createScribePhase1Dispatcher,
+  createScribePhase1Handler,
+  createRuntimeSafetyProbe,
+  createScribePhase1Probes,
+  consumeProbeBudget,
+} from "../functions/scribephase1/index.ts";
+import {
   PostgresConsumeOnceAuthorization,
   PostgresJobRepository,
   type SqlExecutor,
@@ -115,6 +122,26 @@ test("guarded HTTP refuses to start by default, before consuming approval or mak
   const provider = new GuardedHttpProvider({ transport });
   await assert.rejects(provider.submit(crawlRequest), /disabled|preflight|authorization/i);
   assert.equal(calls, 0);
+});
+
+test("guarded HTTP allows a stricter per-probe response cap", async () => {
+  let maxBytes = 0;
+  const transport: GuardedHttpTransport = {
+    resolve: async () => ["8.8.8.8"],
+    request: async (_url, options) => {
+      maxBytes = options.maxBytes;
+      return response(rootUrl, "# docs");
+    },
+  };
+  const boundedProvider = new GuardedHttpProvider({
+    transport,
+    preflight: enabledForOfflineTests,
+    runtimeSafetyVerified: true,
+    consumeOnce: { consumeOnce: async () => {} },
+    maxResponseBytes: 64 * 1024,
+  });
+  await acquirePages(boundedProvider, rootUrl, 1, { maxPolls: 1 });
+  assert.equal(maxBytes, 64 * 1024);
 });
 
 test("mixed public/private DNS answers are all rejected before connection", async () => {
@@ -491,6 +518,10 @@ test("PostgreSQL job repository inserts bounded status and schema permits only o
   assert.equal(calls[0].values[0], "job-1");
   const schema = await readFile(new URL("../src/phase1/postgres-schema.sql", import.meta.url), "utf8");
   assert.match(schema, /CREATE UNIQUE INDEX[\s\S]*WHERE status IN \('queued', 'running'\)/i);
+  assert.match(schema, /'runtime_https', 0, 10/);
+  assert.match(schema, /'object_puts', 0, 20/);
+  assert.match(schema, /'object_gets', 0, 30/);
+  assert.match(schema, /'db_test_rows', 0, 100/);
 });
 
 test("Neon Function rejects missing auth and stays disabled even for an authorized caller", async () => {
@@ -538,6 +569,193 @@ test("Neon Function checks bearer auth before dispatch and caps request bodies",
   }));
   assert.equal(oversized.status, 413);
   assert.equal(dispatched, 0);
+});
+
+test("Neon Function authenticates configured routes and never dispatches unconfigured crawl routes", async () => {
+  const dispatched: string[] = [];
+  const handler = createNeonFunctionHandler({
+    apiToken: "test-only-token",
+    enabled: true,
+    routes: [
+      { method: "GET", path: "/health" },
+      { method: "POST", path: "/probe/runtime" },
+    ],
+    dispatch: async (request) => {
+      dispatched.push(`${request.method} ${new URL(request.url).pathname}`);
+      return Response.json({ ok: true });
+    },
+  });
+
+  for (const [method, path] of [
+    ["GET", "/health"],
+    ["POST", "/probe/runtime"],
+  ]) {
+    const response = await handler(new Request(`https://function.invalid${path}`, { method }));
+    assert.equal(response.status, 401, `${method} ${path} must require a bearer token`);
+  }
+
+  const health = await handler(new Request("https://function.invalid/health", {
+    headers: { authorization: "Bearer test-only-token" },
+  }));
+  assert.equal(health.status, 200);
+  const runtimeProbe = await handler(new Request("https://function.invalid/probe/runtime", {
+    method: "POST",
+    headers: { authorization: "Bearer test-only-token" },
+    body: "{}",
+  }));
+  assert.equal(runtimeProbe.status, 200);
+  const crawl = await handler(new Request("https://function.invalid/api/v1/crawl", {
+    method: "POST",
+    headers: { authorization: "Bearer test-only-token" },
+    body: JSON.stringify({ url: rootUrl }),
+  }));
+  assert.equal(crawl.status, 404);
+  assert.deepEqual(dispatched, ["GET /health", "POST /probe/runtime"]);
+});
+
+test("Scribe Function entrypoint protects every fixed route and excludes crawl", async () => {
+  const probeToken = "a".repeat(32);
+  const handler = createScribePhase1Handler(probeToken, async (request) =>
+    Response.json({ route: new URL(request.url).pathname }),
+  );
+  const routes: Array<[string, string]> = [
+    ["GET", "/health"],
+    ["POST", "/probe/runtime"],
+    ["POST", "/probe/postgres"],
+    ["POST", "/probe/storage"],
+    ["POST", "/probe/fixture"],
+    ["GET", "/artifact/fixture.zip"],
+  ];
+
+  for (const [method, path] of routes) {
+    const denied = await handler(new Request(`https://function.invalid${path}`, { method }));
+    assert.equal(denied.status, 401, `${method} ${path} must require bearer authentication`);
+    const authorized = await handler(new Request(`https://function.invalid${path}`, {
+      method,
+      headers: { authorization: `Bearer ${probeToken}` },
+      ...(method === "POST" ? { body: "{}" } : {}),
+    }));
+    assert.equal(authorized.status, 200, `${method} ${path} must be dispatchable`);
+  }
+
+  const crawl = await handler(new Request("https://function.invalid/api/v1/crawl", {
+    method: "POST",
+    headers: { authorization: `Bearer ${probeToken}` },
+    body: JSON.stringify({ url: rootUrl }),
+  }));
+  assert.equal(crawl.status, 404);
+});
+
+test("Scribe Function rejects a probe token shorter than 32 bytes", async () => {
+  let dispatched = 0;
+  const handler = createScribePhase1Handler("short-token", async () => {
+    dispatched += 1;
+    return Response.json({ ok: true });
+  });
+  const response = await handler(new Request("https://function.invalid/health", {
+    headers: { authorization: "Bearer short-token" },
+  }));
+  assert.equal(response.status, 503);
+  assert.equal(dispatched, 0);
+});
+
+test("Scribe probe dispatcher uses fixed probes and serves only the fixed fixture artifact", async () => {
+  const calls: string[] = [];
+  const dispatcher = createScribePhase1Dispatcher({
+    runtime: async () => { calls.push("runtime"); return { ok: true }; },
+    postgres: async () => { calls.push("postgres"); return { ok: true }; },
+    storage: async () => { calls.push("storage"); return { ok: true }; },
+    fixture: async () => { calls.push("fixture"); return { ok: true }; },
+    downloadFixture: async () => { calls.push("download"); return new Uint8Array([1, 2, 3]); },
+  });
+  const routes: Array<[string, string]> = [
+    ["POST", "/probe/runtime"],
+    ["POST", "/probe/postgres"],
+    ["POST", "/probe/storage"],
+    ["POST", "/probe/fixture"],
+  ];
+  for (const [method, path] of routes) {
+    const response = await dispatcher(new Request(`https://function.invalid${path}`, {
+      method,
+      body: JSON.stringify({ url: "http://127.0.0.1", sql: "DROP TABLE x", key: "../x" }),
+    }));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true });
+  }
+  const download = await dispatcher(new Request("https://function.invalid/artifact/fixture.zip"));
+  assert.equal(download.status, 200);
+  assert.equal(download.headers.get("content-type"), "application/zip");
+  assert.deepEqual(new Uint8Array(await download.arrayBuffer()), new Uint8Array([1, 2, 3]));
+  assert.deepEqual(calls, ["runtime", "postgres", "storage", "fixture", "download"]);
+
+  const missing = createScribePhase1Dispatcher({
+    runtime: async () => ({}),
+    postgres: async () => ({}),
+    storage: async () => ({}),
+    fixture: async () => ({}),
+    downloadFixture: async () => null,
+  });
+  assert.equal((await missing(new Request("https://function.invalid/artifact/fixture.zip"))).status, 404);
+});
+
+test("runtime safety probe pins one fixed public HTTPS request and rejects unsafe DNS before connect", async () => {
+  const calls: Array<{ url: string; pinnedAddress: string; maxBytes: number }> = [];
+  const transport: GuardedHttpTransport = {
+    resolve: async (hostname) => {
+      assert.equal(hostname, "example.com");
+      return ["93.184.216.34"];
+    },
+    request: async (url, options) => {
+      calls.push({ url: url.href, pinnedAddress: options.pinnedAddress, maxBytes: options.maxBytes });
+      return response(url.href, "ok", undefined, { remoteAddress: options.pinnedAddress });
+    },
+  };
+  const result = await createRuntimeSafetyProbe(transport)();
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls, [{
+    url: "https://example.com/",
+    pinnedAddress: "93.184.216.34",
+    maxBytes: 64 * 1024,
+  }]);
+
+  let unsafeRequests = 0;
+  const unsafeTransport: GuardedHttpTransport = {
+    resolve: async () => ["93.184.216.34", "127.0.0.1"],
+    request: async () => { unsafeRequests += 1; return response("https://example.com/", "no"); },
+  };
+  await assert.rejects(createRuntimeSafetyProbe(unsafeTransport)(), /unsafe|reserved|invalid/i);
+  assert.equal(unsafeRequests, 0);
+});
+
+test("runtime safety probe consumes persistent request budget before DNS or network", async () => {
+  let networkCalls = 0;
+  const db: SqlExecutor = {
+    query: async () => ({ rows: [], rowCount: 0 }),
+  };
+  const transport: GuardedHttpTransport = {
+    resolve: async () => { networkCalls += 1; return ["93.184.216.34"]; },
+    request: async () => { networkCalls += 1; return response("https://example.com/", "no"); },
+  };
+  const probe = createRuntimeSafetyProbe(transport, 100, () =>
+    consumeProbeBudget(db, "runtime_https", 1));
+  await assert.rejects(probe(), /budget|limit/i);
+  assert.equal(networkCalls, 0);
+});
+
+test("runtime safety probe deadline covers a stalled DNS lookup", async () => {
+  const transport: GuardedHttpTransport = {
+    resolve: async () => new Promise<readonly string[]>(() => {}),
+    request: async () => response("https://example.com/", "no"),
+  };
+  await assert.rejects(createRuntimeSafetyProbe(transport, 25)(), /deadline/i);
+});
+
+test("default Neon probes fail closed when database and Object Storage bindings are absent", async () => {
+  const probes = createScribePhase1Probes({});
+  await assert.rejects(probes.postgres(), /DATABASE_URL|PostgreSQL/i);
+  await assert.rejects(probes.storage(), /Object Storage|configuration/i);
+  await assert.rejects(probes.fixture(), /Object Storage|configuration/i);
+  await assert.rejects(probes.downloadFixture(), /Object Storage|configuration/i);
 });
 
 test("Neon Object Storage uses private S3 commands and refuses unsafe keys or oversized objects", async () => {

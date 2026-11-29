@@ -8,12 +8,19 @@ export interface NeonFunctionOptions {
   enabled?: boolean;
   maxRequestBytes?: number;
   requestBodyTimeoutMs?: number;
+  routes?: readonly NeonFunctionRoute[];
   dispatch?: (request: Request) => Promise<Response>;
+}
+
+export interface NeonFunctionRoute {
+  method: string;
+  path: string;
 }
 
 export function createNeonFunctionHandler(options: NeonFunctionOptions) {
   const maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
   const requestBodyTimeoutMs = options.requestBodyTimeoutMs ?? PROVIDER_REQUEST_DEADLINE_MS;
+  const routes = options.routes ?? [{ method: "POST", path: "/api/v1/crawl" }];
   if (!Number.isSafeInteger(maxRequestBytes) || maxRequestBytes < 1 ||
     maxRequestBytes > MAX_PROVIDER_RESPONSE_BYTES) {
     throw new Error("Neon Function request byte limit is invalid");
@@ -22,13 +29,19 @@ export function createNeonFunctionHandler(options: NeonFunctionOptions) {
     requestBodyTimeoutMs > PROVIDER_REQUEST_DEADLINE_MS) {
     throw new Error("Neon Function request-body deadline is invalid");
   }
+  if (!Array.isArray(routes) || routes.length === 0 || routes.some((route) =>
+    !route || !/^[A-Z]+$/.test(route.method) || !/^\/[A-Za-z0-9/_.-]*$/.test(route.path)) ||
+    new Set(routes.map(({ method, path }) => `${method} ${path}`)).size !== routes.length) {
+    throw new Error("Neon Function route allowlist is invalid");
+  }
 
   return async (request: Request): Promise<Response> => {
     if (!options.apiToken) return jsonError("Function authentication is not configured", 503);
     if (!hasBearerToken(request.headers.get("authorization"), options.apiToken)) {
       return jsonError("Unauthorized", 401);
     }
-    if (request.method !== "POST" || new URL(request.url).pathname !== "/api/v1/crawl") {
+    const pathname = new URL(request.url).pathname;
+    if (!routes.some((route) => route.method === request.method && route.path === pathname)) {
       return jsonError("Not found", 404);
     }
     if (options.enabled !== true || !options.dispatch) {
@@ -44,7 +57,7 @@ export function createNeonFunctionHandler(options: NeonFunctionOptions) {
       const boundedRequest = new Request(request.url, {
         method: request.method,
         headers: request.headers,
-        body: body.bytes,
+        body: request.method === "GET" || request.method === "HEAD" ? undefined : body.bytes,
         signal: request.signal,
       });
       return withPrivateHeaders(await options.dispatch(boundedRequest));

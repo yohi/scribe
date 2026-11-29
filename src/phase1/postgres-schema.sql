@@ -31,3 +31,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS scribe_phase1_one_active_job
 
 CREATE INDEX IF NOT EXISTS scribe_phase1_jobs_created_at
   ON scribe_phase1_jobs (created_at DESC);
+
+-- Persistent caps keep repeated or concurrent probe invocations inside the Owner-approved limits.
+CREATE TABLE IF NOT EXISTS scribe_phase1_probe_budget (
+  budget_key text PRIMARY KEY CHECK (budget_key IN ('runtime_https', 'object_puts', 'object_gets', 'db_test_rows')),
+  used_count integer NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+  max_count integer NOT NULL CHECK (max_count > 0 AND used_count <= max_count)
+);
+
+INSERT INTO scribe_phase1_probe_budget (budget_key, used_count, max_count)
+VALUES
+  ('runtime_https', 0, 10),
+  ('object_puts', 0, 20),
+  ('object_gets', 0, 30),
+  ('db_test_rows', 0, 100)
+ON CONFLICT (budget_key) DO NOTHING;
