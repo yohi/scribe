@@ -388,11 +388,15 @@ function fingerprintSource(source: NewPhase2Source): string {
     owner: source.owner.toLowerCase(),
     repository: source.repository.toLowerCase(),
     ref: source.ref,
-    paths: [...source.paths].sort(),
+      paths: [...source.paths].sort(compareGitHubPaths),
     maxDocuments: source.maxDocuments,
     normalization: "lf-v1",
   });
   return createHash("sha256").update(canonical).digest("hex");
+}
+
+function compareGitHubPaths(left: string, right: string): number {
+  return left.localeCompare(right, "en");
 }
 
 function validateId(value: string, name: string): void {

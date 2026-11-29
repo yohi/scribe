@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { SqlExecutor } from "../src/phase1/postgres-adapters.ts";
@@ -52,6 +53,40 @@ test("source permission is explicit", async () => {
   assert.equal(created.rightsStatus, "unknown");
   assert.match(calls[0]!.sql, /permission_status[\s\S]*'pending'/);
   assert.match(calls[0]!.sql, /rights_status[\s\S]*'unknown'/);
+});
+
+test("source fingerprint sorts Unicode paths using the fixed English collation", async () => {
+  const paths = ["é.md", "z.md"];
+  const { db, calls } = makeDb([{
+    source_id: "source-1",
+    display_name: "OpenCode docs",
+    github_owner: "anomalyco",
+    github_repository: "opencode",
+    git_ref: "dev",
+    paths,
+    max_documents: 2,
+    permission_status: "pending",
+    rights_status: "unknown",
+    config_revision: 1,
+    compatibility_fingerprint: "a".repeat(64),
+    latest_snapshot_id: null,
+    created_at: "2026-11-29T00:00:00Z",
+    updated_at: "2026-11-29T00:00:00Z",
+  }]);
+  const repository = new Phase2PostgresRepository(db);
+  await repository.registerSource({ ...source, paths, maxDocuments: 2 });
+
+  const canonical = JSON.stringify({
+    schema: 1,
+    provider: "github-document",
+    owner: "anomalyco",
+    repository: "opencode",
+    ref: "dev",
+    paths: [...paths].sort((left, right) => left.localeCompare(right, "en")),
+    maxDocuments: 2,
+    normalization: "lf-v1",
+  });
+  assert.equal(calls[0]!.values[7], createHash("sha256").update(canonical).digest("hex"));
 });
 
 test("job claim has one concurrent winner", async () => {

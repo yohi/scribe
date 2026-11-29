@@ -71,8 +71,8 @@ export class SnapshotService {
       result.documents.length !== source.paths.length || result.documents.length === 0) {
       throw new Error("partial GitHub acquisition cannot be promoted as a snapshot");
     }
-    const expectedPaths = [...source.paths].sort();
-    const receivedPaths = result.documents.map((document) => document.path).sort();
+    const expectedPaths = [...source.paths].sort(compareGitHubPaths);
+    const receivedPaths = result.documents.map((document) => document.path).sort(compareGitHubPaths);
     if (expectedPaths.some((path, index) => path !== receivedPaths[index])) {
       throw new Error("GitHub result does not match the complete registered path set");
     }
@@ -264,6 +264,10 @@ async function buildSnapshotFiles(
     .join("\n");
   files.set("SHA256SUMS", encoder.encode(`${checksums}\n`));
   return files;
+}
+
+function compareGitHubPaths(left: string, right: string): number {
+  return left.localeCompare(right, "en");
 }
 
 function identifyLicense(content: string): string {
