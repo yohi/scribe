@@ -1,74 +1,67 @@
-# Phase 1-E: Bounded Live Document Acquisition
+# Phase 1-E: Fixed-Commit GitHub Document Acquisition
 
-## Intent
+## Intent and scope
 
-Demonstrate one bounded acquisition of actual public OpenCode documentation,
-conversion to Markdown, Bundle/ZIP generation, reserved storage in the existing
-private Neon bucket, and authenticated download. Reuse the Phase 1-C/1-D
-foundation rather than expanding the platform.
+Complete the previously blocked Phase 1-E proof using OpenCode's MIT-licensed
+GitHub source, not the website. Acquire only `LICENSE` and these five files at
+commit `1564bd56ea7e733e98f5a017aa9eb63d92e9f472`:
+`services/site/src/docs/content/{index,agents,commands,config,mcp-servers}.mdx`.
+The output is a verified Markdown Bundle and ZIP in the existing private Neon
+bucket, available only through the existing authenticated download boundary.
 
-## Goals and non-goals
+## Chosen approach
 
-- Add fixed-scope acquisition and artifact routes for
-  `https://opencode.ai/docs/`, at most five pages and depth two, for one Job.
-- Preserve existing bearer authentication, consume-once Postgres authorization,
-  durable Job state, guarded HTTPS/DNS/TLS/peer checks, budget reservation,
-  Bundle contract, reserved storage, and authenticated no-store download.
-- Check only the fixed same-origin robots URL for policy; never include it as a
-  document.
-- Record actual acquisition metadata and partial coverage accurately; do not
-  promote this limited artifact to a normal/latest snapshot.
-- Do not add arbitrary URL input, public publication, JavaScript, LLM use,
-  scheduling, or automatic retries/reissue.
+Add a GitHub-only fixed-scope provider and coordinator. Reuse the pinned HTTPS
+transport, existing bundle/ZIP contracts, reserved storage, and authenticated
+Function routes where safe. Add a separate Postgres consume-once authorization
+and fixed-identity Job adapter over the existing tables: bind provider,
+repository, commit, exact file set (including LICENSE), page limit, Job ID, and
+artifact key. Do not loosen or route GitHub identity through the OpenCode Web
+URL validator or Web provider.
 
-## Approaches
+## Fixed policy and controls
 
-1. **Fixed dedicated routes over existing Phase 1 components (chosen).** Add
-   only the OpenCode acquisition and artifact routes and connect them to the
-   existing persistent authorization, Job, crawl, Bundle, and ReservedObjectStorage
-   components. This keeps policy and identity at the Function boundary and
-   minimizes new infrastructure.
-2. Reuse/extend the synthetic fixture route. Rejected because it mixes live
-   source acquisition with fixture behavior and weakens the separation of
-   artifact identities.
-3. Add a generic crawl API or external orchestration. Rejected because it
-   broadens the URL/security surface or splits one-time authorization and Job
-   guarantees across systems.
+- Fetch only the six exact `raw.githubusercontent.com` URLs constructed from
+  the pinned commit. No branch lookup, API/search, recursive listing, clone,
+  links, or retries.
+- HTTPS only; verify public DNS answers, pin the address, verify TLS hostname
+  and connected peer, reject all redirects, send no GitHub token/cookies/proxy,
+  and reserve persistent HTTPS budget before each request. Enforce a local
+  ceiling of seven requests and existing response/job/transfer/size deadlines.
+- Fetch and verify the exact MIT `LICENSE` and copyright first; on missing,
+  mismatched, oversized, or unsafe content, stop before document requests.
+- Treat MDX as inert text. Convert only safe static Markdown constructs; retain
+  unhandled MDX visibly and record warnings. Never execute JSX, JavaScript,
+  imports, document instructions, or linked content.
+- Include unchanged license text and provenance, original and converted SHA-256,
+  per-file result, and coverage in the Bundle. License and documents must be
+  listed in `SHA256SUMS` and pass `verifyBundle` before ZIP creation.
+- Use distinct fixed Job `phase1e-opencode-github` and object key
+  `probes/phase1/reserved-v1/opencode-github-phase1e.zip`; require existing
+  durable reservation, no collision, readback/hash, committed receipt, and
+  matching completed Job before download.
+- Preserve the existing schema, Web scope, fixture/history, budgets, private
+  storage, and no-store authenticated download. Never merge or publish content.
 
-## Constraints and safety
+## Verification and stop conditions
 
-- Fixed root and same-origin document scope only; HTTPS and existing guarded
-  transport checks apply on every request and redirect.
-- Each actual HTTP request, including robots and failed/redirected requests,
-  consumes persistent HTTPS budget before network access. Exhaustion stops
-  without making that request.
-- Authorization is fixed to the root, page limit five, depth two, short expiry,
-  and one consumption. Any uncertain outcome is terminal; no retry or
-  reissuance.
-- Use a new Phase 1-E key within `reserved-v1`; refuse existing-key collisions.
-  Require reservation, conditional PUT, no SDK retry, readback/hash validation,
-  committed receipt, and complete Job-to-artifact identity before download.
-- Preserve the existing schema and object history. Do not alter the old fixture,
-  primary environment, or master branch; spend at most one deployment and
-  nothing beyond the already approved free-tier budgets.
-- Check robots, terms, and licensing first. Stop live acquisition if policy is
-  prohibitive or materially unclear.
-- The artifact is private, limited evidence, not a complete-site snapshot.
-  Native Storage atomicity remains unproven.
+Node.js 24; preserve the existing 90-test suite and add offline tests for scope,
+authorization/provider separation and replay, redirects, HTTPS budget, license
+gate, inert MDX and warnings, license-inclusive Bundle integrity, Job/artifact
+binding, and download gating. No test performs external network access.
 
-## Verification
+Confirm the approved Neon OAuth identity, Deployment 4, environment names,
+private bucket, schema, and exact counters before any write. Keep the cumulative
+ceilings: deployments 5/5 maximum, invocations 13/50 baseline, conservative
+external HTTPS 3/10 baseline with at most 6 planned requests (7 local ceiling),
+PUT 14/20, GET 20/30, DB rows 16/100, storage 20 MiB, transfer 100 MiB, and
+additional spend $0. Stop before an operation if identity, policy, safety,
+remaining budget, or no-additional-spend cannot be established. Deployment 5
+may be attempted once only. Do not retry an ambiguous approval, deployment,
+acquisition, or download.
 
-Use Node.js 24 offline tests only for implementation verification. Cover
-consume-once authorization, fixed scope/page limit, robots denial, redirect
-scope denial, request-budget exhaustion, storage reservation/readiness,
-job-artifact binding, and partial coverage; the default suite must not use the
-network. Then follow the explicitly approved preflight, Draft PR, single
-Deployment 5, one authorization issuance, one acquisition attempt, and
-authenticated ZIP validation. Record only allowed metadata and hashes publicly.
+## Explicit non-goals
 
-## Builder decisions
-
-The implementer may choose internal names and the smallest compatible wiring
-with existing interfaces. Any need for schema changes, extra budget, broader
-scope, policy ambiguity, or a failed/uncertain one-shot operation is a stop
-condition, not an invitation to expand or retry.
+No OpenCode website crawl, arbitrary URL/repository, generalized provider,
+schema/infrastructure change, public publication, paid fallback, master merge,
+independent review, or follow-on task. Stop at the Human Owner Checkpoint.

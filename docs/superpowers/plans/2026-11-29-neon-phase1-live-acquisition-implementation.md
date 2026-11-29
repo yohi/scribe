@@ -1,10 +1,10 @@
-# Phase 1-E: Bounded Live Document Acquisition Implementation Plan
+# Phase 1-E: Fixed-Commit GitHub Document Acquisition Implementation Plan
 
 > **For agentic workers:** Use the native in-session workflow and complete tasks in order. Use test-first changes; no independent implementation review or subagent review is in scope.
 
-**Goal:** Acquire one bounded set of real OpenCode documentation pages, create a verified Markdown Bundle/ZIP, persist it privately through reserved storage, and expose it only through an authenticated download.
+**Goal:** Acquire the fixed OpenCode GitHub LICENSE and up to five MDX documents, verify a license-inclusive Bundle/ZIP, store it privately, and validate authenticated download.
 
-**Architecture:** Extend the existing Neon Function with fixed Phase 1-E routes and a coordinator that composes existing Postgres authorization/jobs, GuardedHttpProvider, crawl, Bundle, ZIP, and ReservedObjectStorage components. No arbitrary URL input or schema change is introduced.
+**Architecture:** Add a GitHub-only provider/coordinator and fixed-identity Postgres approval/Job adapters without changing the OpenCode Web provider or schema. Reuse the pinned HTTPS transport, Bundle/ZIP, reserved storage, and Function authentication/download.
 
 **Tech Stack:** TypeScript, Node.js 24, Neon Functions, PostgreSQL, existing S3-compatible Neon Storage, `node:test`.
 
@@ -12,106 +12,82 @@
 
 ## Global Constraints
 
-- Root URL is exactly `https://opencode.ai/docs/`; maximum five pages, depth two, one Job, one concurrent acquisition.
-- Only same-origin HTTPS documents are eligible; `https://opencode.ai/robots.txt` is policy-only and is not a document.
-- Do not execute JavaScript or use an LLM; reject authentication-dependent documents; do not expose public artifacts.
-- Keep persistent authorization, reservation, budgets, Bundle contract, and existing private headers intact.
-- Reserve HTTPS budget before every actual request, including robots, redirects, and failures.
-- Use existing schema only; stop if schema changes or extra budget would be necessary.
-- Failed, blocked, incomplete, or ambiguous operations are terminal and must not be retried or reissued.
-- Existing object history and Phase 1-D fixture are immutable; use a new Phase 1-E key under `reserved-v1`.
-- Node.js 24; no default-test external network calls. Deployment 5 at most once; additional spend is 0 USD.
-- No master merge, automatic merge, public document text, daily sync, or follow-on task.
+- Repository `anomalyco/opencode`, commit `1564bd56ea7e733e98f5a017aa9eb63d92e9f472`; exactly five named MDX files plus root `LICENSE`.
+- Fixed HTTPS host `raw.githubusercontent.com`; redirects, retry, link following, APIs, search, branch resolution, and clone are prohibited.
+- GitHub authorization binds the provider, repository, commit, file set, LICENSE, limit, Job, and artifact identity; Web authorization is not reusable.
+- Preserve Web scope, schema, old fixture/history, approved budgets, private bucket, and no-store Bearer download.
+- License must be obtained and verified before any document request; MDX and embedded instructions remain inert.
+- Node.js 24; no external network in tests; Deployment 5 at most once; additional spend $0.
+- No master merge, public content, new PR, independent review, or subsequent task.
 
 ## Review Focus
 
-- Consume-once authorization rejects a replay and a mismatched fixed scope before any provider request.
-- Redirects to a different origin and robots-disallowed paths do not receive a follow-up request.
-- HTTPS budget exhaustion prevents the next request, including a policy request.
-- A reserved-but-uncommitted, missing, or mismatched artifact cannot be downloaded.
-- Page-limit termination is represented as partial coverage rather than complete-site coverage.
+- Scope/path/commit variations and Web-token reuse are rejected before any request.
+- Redirects and non-200/partial/oversized responses stop without retry or follow-up.
+- Persistent or local HTTPS-budget exhaustion stops before DNS/network access.
+- Missing/invalid LICENSE prevents document requests and artifact publication.
+- MDX JSX/imports and instructions are not executed; unsupported syntax is retained or warned.
+- Uncommitted, mismatched, wrong-Job, or wrong-artifact receipts cannot be downloaded.
 
 ---
 
 ## File Structure
 
-- Modify `functions/scribephase1/index.ts`: fixed route allowlist, dependency wiring, safe coordinator responses, artifact retrieval binding.
-- Add `src/phase1/live-acquisition.ts`: fixed constants and one-shot coordinator composing existing interfaces; no HTTP implementation duplication.
-- Modify `src/phase1/guarded-http-provider.ts`: fixed robots policy fetch/evaluation and per-request persistent budget callback, including redirect requests.
-- Modify `tests/neon-phase1.test.ts`: route/auth/dependency integration tests with injected fakes, and GuardedHttpProvider robots/request-budget tests (the repository's existing provider tests live in this file).
-- Add `tests/live-acquisition.test.ts`: focused coordinator, robots/scope/budget, Job/artifact, and partial coverage tests.
-- Modify `tests/guarded-http-provider.test.ts` (or the existing provider test file): robots policy and per-request budget boundary tests.
-- Modify an existing provider/crawl test only if needed to pin a required boundary not exposed through the new coordinator; do not broaden production changes unnecessarily.
+- Add `src/phase1/github-document-provider.ts`: exact file constants, fixed URL validation, inert MDX conversion/warnings, bounded sequential fetch, license-first gate, metadata and hashes.
+- Add `src/phase1/github-live-acquisition.ts`: distinct one-shot Job/artifact identity, GitHub approval consumption, existing Bundle/ZIP/reserved-storage composition and completion gating.
+- Modify `src/phase1/postgres-adapters.ts` only if needed to expose typed SQL interfaces; do not change Web validation or schema. GitHub-specific approval and Job adapters remain in the GitHub-specific module.
+- Modify `src/phase1/bundle.ts`: optional fixed-source provenance/license metadata and supplemental file support, included in `SHA256SUMS` and `verifyBundle`; preserve current callers/contracts.
+- Modify `functions/scribephase1/index.ts`: wire fixed GitHub acquisition to the existing authenticated fixed routes; keep Web acquisition disabled and all existing routes unchanged.
+- Add `tests/github-document-provider.test.ts` and `tests/github-live-acquisition.test.ts`; extend `tests/neon-phase1.test.ts` only for route wiring if needed.
+- Update the existing design and plan documents only; do not create additional design/plan documents.
 
-### Task 1: Fixed-scope acquisition coordinator and safety tests
-
-**Files:**
-- Create: `src/phase1/live-acquisition.ts`
-- Modify: `src/phase1/guarded-http-provider.ts`
-- Create: `tests/live-acquisition.test.ts`
-- Test: `tests/neon-phase1.test.ts` (existing GuardedHttpProvider test file)
-- Test/modify: `tests/neon-phase1.test.ts` only for the Function wiring in Task 2.
+### Task 5: GitHub fixed-source and license-first provider
 
 **Interfaces:**
-- Export fixed constants for root `https://opencode.ai/docs/`, `pageLimit = 5`, `depth = 2`, policy URL `https://opencode.ai/robots.txt`, and a distinct `reserved-v1` artifact key.
-- Export `createLiveAcquisition(options)` with injected `SqlExecutor`, guarded page provider, reserved storage adapter, and clock/UUID seams as needed for deterministic tests.
-- Expose one `acquire(approvalToken: string)` operation and one `getCompletedArtifact()` operation; callers cannot supply URLs, limits, depth, Job IDs, or object keys.
-- Return only allowlisted, non-secret acquisition metadata; never echo authorization tokens or fetched page bodies through the acquisition response.
+- Export constants for repository, commit, five document paths, LICENSE path, provider name, fixed source identity, and maximum 7 HTTP requests.
+- Export a provider factory using an injected `GuardedHttpTransport`-compatible interface and pre-request budget callback; return source bytes, transformed Markdown, original/converted SHA-256, Git blob SHA where independently verified, license identity/hash, failures, warnings, and coverage.
+- Every URL must be derived internally from constants. Provider must fetch LICENSE first and abort without any document request unless MIT/copyright checks pass.
 
-- [ ] **Step 1: Add failing tests** for: fixed-scope request shape; consume-once rejection before provider calls; robots denial; out-of-scope redirect rejection; budget exhaustion before the next request; page-limit partial coverage; one durable Job; artifact is unavailable until Job complete, receipt committed, readback SHA matches, and Job identity matches. Add provider tests proving robots is fetched only at the fixed origin URL, disallowed paths are not requested, and budget is consumed before every HTTP request/redirect.
-- [ ] **Step 2: Run focused tests** with Node.js 24: `node --test tests/live-acquisition.test.ts`; confirm expected failures.
-- [ ] **Step 3: Implement the smallest coordinator** that calls existing authorization, budget, provider, crawl, Bundle, ZIP, Job, and ReservedObjectStorage interfaces; model robots as policy-only and exclude it from collected pages. Treat errors/unknown outcomes as terminal and do not retry.
-- [ ] **Step 4: Run focused tests** and make all new coordinator tests pass without network access.
+- [ ] Add offline failing tests for exact allowlist, path/commit/traversal/host rejection, redirects, 403/429/partial/oversized/body format, budget-before-request, license-first order and failure gate.
+- [ ] Add tests proving MDX JSX/import/instruction content is not executed, unsupported syntax survives visibly or is warned, and source/converted hashes differ when conversion changes bytes.
+- [ ] Run focused tests on Node 24 and observe the expected failures.
+- [ ] Implement the smallest dedicated provider; use the pinned transport, no token/auth headers, no redirects and no retries.
+- [ ] Run focused tests and verify no test uses external network.
 
-### Task 2: Function route and dependency wiring
-
-**Files:**
-- Modify: `functions/scribephase1/index.ts`
-- Modify: `tests/neon-phase1.test.ts`
-- Test: `tests/live-acquisition.test.ts`
+### Task 6: Fixed GitHub authorization, Job, Bundle and artifact
 
 **Interfaces:**
-- Add only fixed `POST /pilot/opencode/acquire` and `GET /pilot/opencode/bundle.zip` routes (or equivalent fixed paths if existing conventions require).
-- Add optional injected live-acquisition dependency to the Function factory for tests; production wiring must use the configured Postgres executor, GuardedHttpProvider, and ReservedObjectStorage.
-- Require the existing bearer authentication for both routes. The acquire request body is empty/ignored or strictly empty; it must not accept a URL or scope.
-- Download must return ZIP with `Content-Type: application/zip`, attachment disposition, and existing `Cache-Control: no-store`.
+- Fixed Job ID: `phase1e-opencode-github`.
+- Fixed artifact key: `probes/phase1/reserved-v1/opencode-github-phase1e.zip`.
+- Add GitHub-only approval issue/consume logic over existing approval columns, comparing a fixed serialized identity that includes provider, repository, commit, exact six paths, and five-document limit. Preserve expiry, revoked/consumed checks, hashed bearer token, and consume-once semantics.
+- Add GitHub-only Job identity validation over the existing Job table; do not loosen `PostgresJobRepository` or `validateScopedUrl`.
+- Bundle metadata must record provider/repository/commit, source paths/URLs, original and transformed SHA-256, license identity/hash, timestamps, per-file successes/failures, warnings and coverage. Include unchanged `licenses/opencode-MIT.txt` before generating checksums.
 
-- [ ] **Step 1: Add failing integration tests** for unauthenticated access, invalid body/scope, one successful coordinator call, a second acquisition rejection, and download denial before a completed matching Job.
-- [ ] **Step 2: Run the focused Function tests** and confirm expected failures.
-- [ ] **Step 3: Add route allowlist, fixed dispatch, production dependency wiring, and response shaping** without changing fixture routes or the existing auth wrapper.
-- [ ] **Step 4: Run focused tests**; verify there is no route or input path for arbitrary URL acquisition.
+- [ ] Add failing tests for GitHub authorization binding/replay/Web-token rejection; fixed Job and artifact identity; missing license; license-inclusive manifest/checksum; ZIP round trip; and download denial before matching committed completion.
+- [ ] Run focused tests and confirm failure.
+- [ ] Implement GitHub-only adapters/coordinator with one acquisition attempt, fixed order, sequential document requests, Bundle verification, ZIP verification, reservation/readback/receipt, and Job completion.
+- [ ] Ensure any error or ambiguous state is terminal and non-downloadable; do not retry or reissue.
+- [ ] Run focused tests and existing Bundle/ZIP tests.
 
-### Task 3: Full offline regression and release preflight
+### Task 7: Authenticated Function wiring and full offline verification
 
-**Files:**
-- Modify only tests/source required by failures in Tasks 1-2.
+- [ ] Extend Function tests first for Bearer protection, empty fixed request, no arbitrary source inputs, one-shot acquisition and completed-artifact-only ZIP response.
+- [ ] Wire the GitHub coordinator behind fixed routes without enabling the Web coordinator or changing existing routes/auth behavior.
+- [ ] Run `node --version`, `npm ci`, `npm test`, and `git diff --check`; require Node 24 and all original 90 tests plus new tests to pass.
+- [ ] Build the Node 24 prebuilt Function bundle and verify it contains the fixed routes/provider, no credentials, no arbitrary URL path, and unchanged environment variable names.
+- [ ] Stop before live operations if tests, identity, policy, safety, budget, Free/no-additional-spend, or deployment conditions are uncertain.
 
-- [ ] **Step 1: Run `node --version`** and confirm Node.js 24.
-- [ ] **Step 2: Run `npm ci`** only if dependencies/lockfile require a clean install; do not change dependency versions.
-- [ ] **Step 3: Run `npm test`** and require the original 84 tests plus new tests to pass.
-- [ ] **Step 4: Run `git diff --check`** and inspect the final diff, fixed route table, and tests; confirm no default test uses external network.
-- [ ] **Step 5: Stop before deployment if any safety-critical test fails, if the target identity/counters differ from approved baseline, if Free/no-additional-spend cannot be established, or if policy review is unclear.**
+### Task 8: Existing Draft PR #8, Deployment 5, and one live proof
 
-### Task 4: Policy, OAuth preflight, Draft PR, and single Deployment 5
-
-- [ ] **Step 1: Confirm exact branch/HEAD and create the approved feature branch without disturbing existing untracked owner files.**
-- [ ] **Step 2: Use the approved OAuth CLI child-process environment (`NEON_API_KEY` removed; `XDG_CONFIG_HOME=$HOME/.config`); verify Free plan, target Project/Branch/Endpoint, active Deployment 4, existing environment variable names, private bucket, existing schema, and exact persistent counters. Never print or copy credentials.**
-- [ ] **Step 3: Review `robots.txt`, applicable terms, and license for private reference use. Record policy outcome; if prohibited, restricted, or materially unclear, stop without issuing authorization or fetching documents.**
-- [ ] **Step 4: Calculate worst-case invocation, HTTPS (maximum policy plus at most five page requests, bounded redirects), PUT, GET, and DB-row use against the approved remaining counters. Stop if any upper bound does not fit.**
-- [ ] **Step 5: Create the Draft PR using the repository template and record the exact tested HEAD.**
-- [ ] **Step 6: Build Node.js 24 prebuilt entrypoint/ZIP from that HEAD; verify ZIP CRC, SHA-256, route allowlist, no arbitrary URL surface, consume-once gate, and preserved environment names.**
-- [ ] **Step 7: Deploy exactly once as Deployment 5 with `--no-bundle` and no environment override; any failure consumes the deployment allowance and must not be retried.**
-
-### Task 5: One authorized live acquisition and artifact validation
-
-- [ ] **Step 1: Confirm Deployment 5 is completed and perform one authenticated Health request.**
-- [ ] **Step 2: Re-read persistent counters and verify the approved worst-case budget still fits; otherwise stop before authorization issuance.**
-- [ ] **Step 3: Inspect robots policy and fixed terms/license conclusions are recorded. If still allowed, issue one short-lived Postgres approval bound exactly to the root, five pages, and depth two; do not expose token value in logs or evidence.**
-- [ ] **Step 4: Invoke the fixed acquisition route exactly once. Never retry after timeout, ambiguous response, failure, partial result, or lost connection.**
-- [ ] **Step 5: Verify Job identity/state, pages and statuses, source URLs, robots decisions, actual coverage/partial status, HTTP request count, Markdown conversion, object reservation, committed receipt, artifact identity, and persistent counter deltas.**
-- [ ] **Step 6: Perform one authenticated ZIP GET. Validate ZIP CRC, SHA-256 against committed receipt, internal `SHA256SUMS`, manifest/source identities, required Bundle files, and representative heading/table/link/code conversions.**
-- [ ] **Step 7: Record only approved metadata and hashes in Issue #3 and the Draft PR; leave document text private; mark owner browser download `NOT_VERIFIED` unless actually confirmed. Stop at Human Owner Checkpoint.**
+- [ ] Reconfirm branch `feature/neon-phase1-live-acquisition`, expected base and PR HEAD ancestry; update existing PR #8 only. Never create a PR or touch the existing untracked owner runtime plan.
+- [ ] OAuth read-only preflight: Free plan; project/branch/endpoint; Deployment 4/runtime; environment names; private bucket; existing schema; counters. No secrets in output.
+- [ ] Confirm exact counters and remaining budgets against worst case: one deployment, existing invocations, at most 6 planned GitHub HTTPS requests and 7 local ceiling, up to one artifact PUT plus bounded verification GETs, DB rows, 20 MiB storage, 100 MiB transfer, $0 additional spend.
+- [ ] Commit and push tested implementation to the branch; update PR #8; build/preflight from exact HEAD.
+- [ ] Deploy once only as Deployment 5 using the approved prebuilt Node 24 entrypoint and `--no-bundle`. A failure consumes the deployment allowance; do not retry.
+- [ ] Verify authenticated health and unchanged budgets before issuing one expiring GitHub-scoped approval. Never print/store the raw token in logs or public evidence.
+- [ ] Invoke the fixed acquisition route once. Validate license-first result, source/converted hashes, coverage, persistent counter deltas, ZIP CRC/SHA, `SHA256SUMS`, manifest, MIT text, actual document content, committed receipt, private storage and authenticated no-store download.
+- [ ] Record safe metadata/hashes and result in Issue #3 and PR #8. Mark owner browser download `NOT_VERIFIED` unless confirmed. Stop at Human Owner Checkpoint; no merge or follow-on task.
 
 ## Execution Notes
 
-Run the plan natively in this session. Do not start independent review, merge, deployment retry, follow-on task, or public publication. If a task exposes a need for schema change, extra budget, broader scope, or an unapproved external action, stop and report the blocker rather than adapting around it.
+Execute natively in this session with test-first changes. No subagents or independent review. Do not begin a live operation after an ambiguous prior operation. Stop if the fixed source, rights, safety, budget, schema, storage, or deployment prerequisites are not satisfied.

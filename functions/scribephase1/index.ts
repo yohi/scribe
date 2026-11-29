@@ -26,11 +26,11 @@ import { createNeonS3Client, NeonObjectStorage } from "../../src/phase1/neon-sto
 import type { NeonStorageEnvironment } from "../../src/phase1/neon-storage.ts";
 import { ReservedObjectStorage, RESERVED_OBJECT_PREFIX } from "../../src/phase1/reserved-storage.ts";
 import {
-  createLiveAcquisition,
-  LIVE_OPENCODE_DEPTH,
-  LIVE_OPENCODE_PAGE_LIMIT,
-  LIVE_OPENCODE_ROOT,
-} from "../../src/phase1/live-acquisition.ts";
+  createGitHubDocumentAcquisition,
+  GitHubDocumentJobRepository,
+  PostgresGitHubDocumentAuthorization,
+} from "../../src/phase1/github-live-acquisition.ts";
+import { createGitHubDocumentProvider } from "../../src/phase1/github-document-provider.ts";
 
 export const SCRIBE_PHASE1_ROUTES: readonly NeonFunctionRoute[] = [
   { method: "GET", path: "/health" },
@@ -41,6 +41,8 @@ export const SCRIBE_PHASE1_ROUTES: readonly NeonFunctionRoute[] = [
   { method: "GET", path: "/artifact/fixture.zip" },
   { method: "POST", path: "/pilot/opencode/acquire" },
   { method: "GET", path: "/pilot/opencode/bundle.zip" },
+  { method: "POST", path: "/pilot/opencode/github/acquire" },
+  { method: "GET", path: "/pilot/opencode/github/bundle.zip" },
 ];
 
 export const SCRIBE_PHASE1_BUCKET = "scribe-phase1";
@@ -56,7 +58,10 @@ export interface ScribePhase1Probes {
   storage: () => Promise<unknown>;
   fixture: () => Promise<unknown>;
   downloadFixture: () => Promise<Uint8Array | null>;
-  liveAcquisition?: Pick<ReturnType<typeof createLiveAcquisition>, "acquire" | "getCompletedArtifact">;
+  githubAcquisition?: Pick<
+    ReturnType<typeof createGitHubDocumentAcquisition>,
+    "acquire" | "getCompletedArtifact"
+  >;
 }
 
 export interface ScribePhase1Environment extends NeonStorageEnvironment {
@@ -67,7 +72,10 @@ export interface ScribePhase1ProbeDependencies {
   db?: SqlExecutor;
   storage?: Pick<NeonObjectStorage, "put" | "get">;
   runtimeProbe?: () => Promise<unknown>;
-  liveAcquisition?: Pick<ReturnType<typeof createLiveAcquisition>, "acquire" | "getCompletedArtifact">;
+  githubAcquisition?: Pick<
+    ReturnType<typeof createGitHubDocumentAcquisition>,
+    "acquire" | "getCompletedArtifact"
+  >;
 }
 
 export type ProbeBudgetKey = "runtime_https" | "object_puts" | "object_gets" | "db_test_rows";
@@ -119,26 +127,13 @@ export function createScribePhase1Probes(
       makeStorage().put(key, bytes, contentType),
     get: async (key: string) => makeStorage().get(key),
   };
-  const liveAcquisition = dependencies.liveAcquisition ?? createLiveAcquisition({
-    jobs: new PostgresJobRepository(db),
-    authorize: (token) => new PostgresConsumeOnceAuthorization(db, token, {
-      sourceUrl: LIVE_OPENCODE_ROOT,
-      pageLimit: LIVE_OPENCODE_PAGE_LIMIT,
-      depth: LIVE_OPENCODE_DEPTH,
+  const githubAcquisition = dependencies.githubAcquisition ?? createGitHubDocumentAcquisition({
+    jobs: new GitHubDocumentJobRepository(db),
+    authorize: (token) => new PostgresGitHubDocumentAuthorization(db, token),
+    createProvider: () => createGitHubDocumentProvider({
+      transport: new NodePinnedHttpsTransport(),
+      reserveHttpsRequest: () => consumeProbeBudget(db, "runtime_https", 1),
     }),
-    createProvider: (authorization, reserveHttpsRequest) => new GuardedHttpProvider({
-      preflight: {
-        liveEnabled: true,
-        planVerified: true,
-        budgetVerified: true,
-        networkSafetyVerified: true,
-      },
-      runtimeSafetyVerified: true,
-      consumeOnce: authorization,
-      respectRobots: true,
-      reserveHttpsRequest,
-    }),
-    reserveHttpsRequest: () => consumeProbeBudget(db, "runtime_https", 1),
     reserveJobRow: () => consumeProbeBudget(db, "db_test_rows", 1),
     storage: liveStorage,
   });
@@ -153,7 +148,7 @@ export function createScribePhase1Probes(
     storage: async () => runObjectStorageProbe(makeStorage, makeStorage),
     fixture: async () => buildAndStoreFixture(makeStorage()),
     downloadFixture: async () => makeStorage().get(SCRIBE_PHASE1_ARTIFACT_KEY),
-    liveAcquisition,
+    githubAcquisition,
   };
 }
 
@@ -506,28 +501,38 @@ function withAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
 export function createScribePhase1Dispatcher(probes: ScribePhase1Probes): Dispatch {
   return async (request) => {
     const path = new URL(request.url).pathname;
-    if (request.method === "POST" && path === "/pilot/opencode/acquire") {
-      if (!probes.liveAcquisition) return Response.json({ error: "Live acquisition is not configured" }, { status: 503 });
+    if ((request.method === "POST" && path === "/pilot/opencode/acquire") ||
+      (request.method === "GET" && path === "/pilot/opencode/bundle.zip")) {
+      return Response.json({ error: "OpenCode website acquisition is disabled" }, { status: 410 });
+    }
+    if (request.method === "POST" && path === "/pilot/opencode/github/acquire") {
+      if (!probes.githubAcquisition) {
+        return Response.json({ error: "GitHub document acquisition is not configured" }, { status: 503 });
+      }
+      if (new URL(request.url).search) return Response.json({ error: "Query parameters are not accepted" }, { status: 400 });
       const body = new Uint8Array(await request.arrayBuffer());
       if (body.byteLength !== 0) return Response.json({ error: "Request body must be empty" }, { status: 400 });
-      const approvalToken = request.headers.get("x-scribe-crawl-authorization");
-      if (!approvalToken) return Response.json({ error: "Crawl authorization is required" }, { status: 401 });
+      const approvalToken = request.headers.get("x-scribe-github-authorization");
+      if (!approvalToken) return Response.json({ error: "GitHub authorization is required" }, { status: 401 });
       try {
-        const result = await probes.liveAcquisition.acquire(approvalToken);
+        const result = await probes.githubAcquisition.acquire(approvalToken);
         return Response.json(result, { status: result.status === "complete" ? 200 : 409 });
       } catch {
-        return Response.json({ error: "Live acquisition failed" }, { status: 503 });
+        return Response.json({ error: "GitHub document acquisition failed" }, { status: 503 });
       }
     }
-    if (request.method === "GET" && path === "/pilot/opencode/bundle.zip") {
-      if (!probes.liveAcquisition) return Response.json({ error: "Live acquisition is not configured" }, { status: 503 });
+    if (request.method === "GET" && path === "/pilot/opencode/github/bundle.zip") {
+      if (new URL(request.url).search) return Response.json({ error: "Query parameters are not accepted" }, { status: 400 });
+      if (!probes.githubAcquisition) {
+        return Response.json({ error: "Artifact not found" }, { status: 404 });
+      }
       try {
-        const bytes = await probes.liveAcquisition.getCompletedArtifact();
+        const bytes = await probes.githubAcquisition.getCompletedArtifact();
         if (!bytes) return Response.json({ error: "Artifact not found" }, { status: 404 });
         return new Response(bytes, {
           headers: {
             "Content-Type": "application/zip",
-            "Content-Disposition": 'attachment; filename="scribe-opencode-phase1e.zip"',
+            "Content-Disposition": 'attachment; filename="scribe-opencode-github-phase1e.zip"',
           },
         });
       } catch {

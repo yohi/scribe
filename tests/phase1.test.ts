@@ -489,6 +489,59 @@ test("bundle manifest and SHA256SUMS verify exact generated files", async () => 
   assert.equal(await verifyBundle(corrupted), false);
 });
 
+test("GitHub source provenance and unchanged LICENSE are covered by Bundle integrity", async () => {
+  const licenseBytes = new TextEncoder().encode("MIT License\nCopyright (c) 2025 opencode\n");
+  const bundle = await buildBundle({
+    ...input,
+    provider: "github-document",
+    sourceMetadata: {
+      provider: "github-document",
+      repository_url: "https://github.com/anomalyco/opencode",
+      commit_sha: "1564bd56ea7e733e98f5a017aa9eb63d92e9f472",
+      source_paths: ["services/site/src/docs/content/index.mdx"],
+      license: {
+        identity: "MIT",
+        source_path: "LICENSE",
+        source_url: "https://raw.githubusercontent.com/anomalyco/opencode/pinned/LICENSE",
+        sha256: createHash("sha256").update(licenseBytes).digest("hex"),
+        git_blob_sha1: "e".repeat(40),
+      },
+      acquired_at: input.createdAt,
+      success_count: 1,
+      failure_count: 0,
+      failed_files: [],
+      conversion_warnings: [],
+      coverage: "complete",
+    },
+    records: [{
+      ...input.records[0]!,
+      sourcePath: "services/site/src/docs/content/index.mdx",
+      originalSha256: "a".repeat(64),
+      convertedSha256: "b".repeat(64),
+      gitBlobSha1: "c".repeat(40),
+    }],
+    supplementalFiles: new Map([["licenses/opencode-MIT.txt", licenseBytes]]),
+  });
+  const manifest = JSON.parse(new TextDecoder().decode(bundle.files.get("manifest.json")));
+  const sums = new TextDecoder().decode(bundle.files.get("SHA256SUMS"));
+
+  assert.equal(new TextDecoder().decode(bundle.files.get("licenses/opencode-MIT.txt")), new TextDecoder().decode(licenseBytes));
+  assert.match(sums, new RegExp(`  licenses/opencode-MIT\\.txt\\n`));
+  assert.equal(manifest.source_metadata.provider, "github-document");
+  assert.equal(manifest.source_metadata.repository_url, "https://github.com/anomalyco/opencode");
+  assert.equal(manifest.source_metadata.commit_sha, "1564bd56ea7e733e98f5a017aa9eb63d92e9f472");
+  assert.equal(manifest.source_metadata.license.sha256, createHash("sha256").update(licenseBytes).digest("hex"));
+  assert.equal(manifest.source_metadata.license.git_blob_sha1, "e".repeat(40));
+  assert.equal(manifest.documents[0].source_path, "services/site/src/docs/content/index.mdx");
+  assert.equal(manifest.documents[0].original_sha256, "a".repeat(64));
+  assert.equal(manifest.documents[0].converted_sha256, "b".repeat(64));
+  assert.equal(manifest.documents[0].git_blob_sha1, "c".repeat(40));
+  assert.equal(await verifyBundle(bundle.files), true);
+  const corrupted = new Map(bundle.files);
+  corrupted.set("licenses/opencode-MIT.txt", new TextEncoder().encode("replaced"));
+  assert.equal(await verifyBundle(corrupted), false);
+});
+
 test("bundle rejects missing coverage instead of asserting completeness", async () => {
   const { coverage: _coverage, ...withoutCoverage } = input;
   await assert.rejects(buildBundle(withoutCoverage as BundleInput), /coverage/i);
