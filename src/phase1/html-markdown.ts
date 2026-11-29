@@ -1,5 +1,5 @@
 import { NodeHtmlMarkdown } from "node-html-markdown";
-import { parse } from "parse5";
+import { parse, parseFragment } from "parse5";
 import { MAX_MARKDOWN_PAGE_BYTES, MAX_PROVIDER_RESPONSE_BYTES, utf8ByteLength } from "./limits.ts";
 import { normalizeMarkdown, validateScopedUrl } from "./url.ts";
 
@@ -136,7 +136,8 @@ function transformMarkdownLinks(
       const opening = bracketStack.pop()!;
       if (markdown[index + 1] === "(") {
         const parsed = parseInlineLinkDestination(markdown, index + 1);
-        if (parsed.destination !== null) {
+        const containsLineBreak = /[\r\n]/.test(markdown.slice(index + 2, parsed.end - 1));
+        if (parsed.destination !== null && !containsLineBreak) {
           const tokenStart = opening.isImage ? opening.start - 1 : opening.start;
           const link: MarkdownLinkNode = {
             tokenStart,
@@ -153,7 +154,9 @@ function transformMarkdownLinks(
           precedingBackslashes = 0;
           continue;
         }
-        index = Math.max(index, parsed.resumeAt - 1);
+        // A malformed outer link must not hide a valid link in its destination or title.
+        // The for-loop increment then resumes immediately after the opening parenthesis.
+        index += 1;
         precedingBackslashes = 0;
         continue;
       }
@@ -186,7 +189,7 @@ function transformMarkdownLinks(
       if (hasUnsafeLinkScheme(link.destination)) {
         output.push(label);
       } else {
-        output.push(`${link.isImage ? "!" : ""}[${label}]${markdown.slice(link.closeBracket, link.end)}`);
+        output.push(`${link.isImage ? "!" : ""}[${label}]${markdown.slice(link.closeBracket + 1, link.end)}`);
       }
       cursor = link.end;
     }
@@ -200,22 +203,22 @@ function transformMarkdownLinks(
 function parseInlineLinkDestination(
   markdown: string,
   openParen: number,
-): { destination: string | null; end: number; resumeAt: number } {
+): { destination: string | null; end: number } {
   let index = openParen + 1;
   while (isMarkdownWhitespace(markdown[index])) index += 1;
-  if (index >= markdown.length) return { destination: null, end: index, resumeAt: index };
+  if (index >= markdown.length) return { destination: null, end: index };
 
   let destination: string;
   if (markdown[index] === "<") {
     const start = ++index;
     while (index < markdown.length && markdown[index] !== ">") {
       if (markdown[index] === "[" || markdown[index] === "]") {
-        return { destination: null, end: index, resumeAt: index };
+        return { destination: null, end: index };
       }
       if (markdown[index] === "\\" && index + 1 < markdown.length) index += 1;
       index += 1;
     }
-    if (index >= markdown.length) return { destination: null, end: index, resumeAt: index };
+    if (index >= markdown.length) return { destination: null, end: index };
     destination = markdown.slice(start, index).trim();
     index += 1;
   } else {
@@ -224,7 +227,7 @@ function parseInlineLinkDestination(
     while (index < markdown.length) {
       const char = markdown[index]!;
       if (char === "[" || char === "]") {
-        return { destination: null, end: index, resumeAt: index };
+        return { destination: null, end: index };
       }
       if (char === "\\" && index + 1 < markdown.length) {
         index += 2;
@@ -234,14 +237,13 @@ function parseInlineLinkDestination(
       if (char === "(") {
         parentheses += 1;
         if (parentheses > MAX_MARKDOWN_LINK_NESTING) {
-          return { destination: null, end: index, resumeAt: index };
+          return { destination: null, end: index };
         }
       } else if (char === ")") {
         if (parentheses === 0) {
           return {
             destination: markdown.slice(start, index).trim(),
             end: index + 1,
-            resumeAt: index + 1,
           };
         }
         parentheses -= 1;
@@ -253,9 +255,9 @@ function parseInlineLinkDestination(
 
   while (isMarkdownWhitespace(markdown[index])) index += 1;
   if (markdown[index] === ")") {
-    return { destination, end: index + 1, resumeAt: index + 1 };
+    return { destination, end: index + 1 };
   }
-  if (index >= markdown.length) return { destination: null, end: index, resumeAt: index };
+  if (index >= markdown.length) return { destination: null, end: index };
 
   const titleStart = markdown[index];
   if (titleStart === "\"" || titleStart === "'") {
@@ -264,7 +266,7 @@ function parseInlineLinkDestination(
       if (markdown[index] === "\\" && index + 1 < markdown.length) index += 1;
       index += 1;
     }
-    if (index >= markdown.length) return { destination: null, end: index, resumeAt: index };
+    if (index >= markdown.length) return { destination: null, end: index };
     index += 1;
   } else if (titleStart === "(") {
     let depth = 1;
@@ -278,16 +280,16 @@ function parseInlineLinkDestination(
       else if (markdown[index] === ")") depth -= 1;
       index += 1;
     }
-    if (depth !== 0) return { destination: null, end: index, resumeAt: index };
+    if (depth !== 0) return { destination: null, end: index };
   } else {
-    return { destination: null, end: index, resumeAt: index };
+    return { destination: null, end: index };
   }
 
   while (isMarkdownWhitespace(markdown[index])) index += 1;
   if (markdown[index] === ")") {
-    return { destination, end: index + 1, resumeAt: index + 1 };
+    return { destination, end: index + 1 };
   }
-  return { destination: null, end: index, resumeAt: index };
+  return { destination: null, end: index };
 }
 
 function isMarkdownWhitespace(value: string | undefined): boolean {
@@ -295,5 +297,28 @@ function isMarkdownWhitespace(value: string | undefined): boolean {
 }
 
 function hasUnsafeLinkScheme(destination: string): boolean {
-  return /^(?:javascript|data|vbscript|file):/i.test(destination.trim());
+  const decoded = decodeMarkdownDestination(destination);
+  const normalized = decoded.replace(/[\u0000-\u0020\u007f]/g, "");
+  return /^(?:javascript|data|vbscript|file):/i.test(normalized);
+}
+
+function decodeMarkdownDestination(destination: string): string {
+  const decodedHtml = decodeHtmlCharacterReferences(destination);
+  return decodedHtml.replace(/\\([\s\S])/g, (escape, character: string) => {
+    const code = character.charCodeAt(0);
+    const isAsciiPunctuation =
+      (code >= 0x21 && code <= 0x2f) ||
+      (code >= 0x3a && code <= 0x40) ||
+      (code >= 0x5b && code <= 0x60) ||
+      (code >= 0x7b && code <= 0x7e);
+    return isAsciiPunctuation ? character : escape;
+  });
+}
+
+function decodeHtmlCharacterReferences(value: string): string {
+  const escapedAttribute = value.replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  const fragment = parseFragment(`<a href="${escapedAttribute}"></a>`) as {
+    childNodes?: Array<{ attrs?: Array<{ name: string; value: string }> }>;
+  };
+  return fragment.childNodes?.[0]?.attrs?.find((attribute) => attribute.name === "href")?.value ?? value;
 }

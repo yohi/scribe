@@ -367,6 +367,34 @@ test("Markdown sanitizer rejects unsafe schemes in nested, malformed, and angle-
   assert.doesNotMatch(convertedHtml, /javascript:/i);
 });
 
+test("Markdown sanitizer resumes after invalid links and catches escaped or entity-encoded schemes", () => {
+  const malformedLinks = [
+    '[a](https://example.com "[xss](javascript:alert(1))',
+    '[a](https://example.com "[xss](javascript:alert(1))" extra)',
+    '[a](https://example.com "title\n\n[xss](javascript:alert(1))\n")',
+  ];
+  for (const markdown of malformedLinks) {
+    assert.doesNotMatch(sanitizeFetchedMarkdown(markdown), /javascript:/i);
+  }
+
+  const encodedSchemes = [
+    "[x](javascript\\:alert(1))",
+    "[x](javascript&#58;alert(1))",
+    "[x](&#106;avascript:alert(1))",
+    "[x](java&#10;script:alert(1))",
+  ];
+  for (const markdown of encodedSchemes) {
+    assert.equal(sanitizeFetchedMarkdown(markdown), "x");
+  }
+});
+
+test("Markdown sanitizer preserves the syntax of ordinary links", () => {
+  assert.equal(
+    sanitizeFetchedMarkdown('[label](https://example.com "title")'),
+    '[label](https://example.com "title")',
+  );
+});
+
 test("PostgreSQL approval uses a hashed capability and conditional consume-once update", async () => {
   const calls: Array<{ sql: string; values: readonly unknown[] }> = [];
   const db: SqlExecutor = {
