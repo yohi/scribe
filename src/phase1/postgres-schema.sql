@@ -46,3 +46,17 @@ VALUES
   ('object_gets', 0, 30),
   ('db_test_rows', 0, 100)
 ON CONFLICT (budget_key) DO NOTHING;
+
+-- New namespace only; permanent receipts are never released or recycled after failure.
+CREATE TABLE IF NOT EXISTS scribe_phase1_object_reservations (
+  bucket text NOT NULL CHECK (bucket = 'scribe-phase1'),
+  object_key text NOT NULL CHECK (
+    length(object_key) BETWEEN 1 AND 512
+    AND object_key LIKE 'probes/phase1/reserved-v1/%'
+  ),
+  reservation_id uuid NOT NULL UNIQUE,
+  sha256 char(64) NOT NULL CHECK (sha256 ~ '^[a-f0-9]{64}$'),
+  reserved_at timestamptz NOT NULL DEFAULT now(),
+  committed_at timestamptz,
+  PRIMARY KEY (bucket, object_key)
+);

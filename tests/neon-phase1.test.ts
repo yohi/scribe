@@ -848,3 +848,39 @@ test("Neon Function cancels and rejects a stalled authenticated request body", a
   assert.ok(result, "handler should not wait indefinitely for an authenticated request body");
   assert.equal(result.status, 408);
 });
+
+test("runtime probe reports fixed failure stages without leaking underlying error data", async () => {
+  const stages: string[] = [];
+  const failing: GuardedHttpTransport = {
+    resolve: async () => { throw new Error("secret-like-untrusted-error"); },
+    request: async () => { throw new Error("unexpected request"); },
+  };
+  const dispatcher = createScribePhase1Dispatcher({
+    runtime: createRuntimeSafetyProbe(failing, 100, async () => {}, (stage) => stages.push(stage)),
+    postgres: async () => ({}),
+    storage: async () => ({}),
+    fixture: async () => ({}),
+    downloadFixture: async () => null,
+  });
+  const result = await dispatcher(new Request("https://function.invalid/probe/runtime", { method: "POST" }));
+  assert.equal(result.status, 503);
+  assert.deepEqual(await result.json(), { error: "Probe failed", stage: "dns", code: "failed" });
+  assert.deepEqual(stages, ["budget", "dns"]);
+});
+
+test("runtime probe rejects unexpected HTTP status and TLS/peer failure independently", async () => {
+  for (const [overrides, stage, code] of [
+    [{ tlsAuthorized: false }, "tls_verification", "tls_unauthorized"],
+    [{ remoteAddress: "1.1.1.1" }, "peer_verification", "peer_mismatch"],
+    [{ status: 302 }, "http_status", "unexpected_http_status"],
+    [{ status: 206 }, "http_status", "unexpected_http_status"],
+  ] as const) {
+    const transport: GuardedHttpTransport = {
+      resolve: async () => ["8.8.8.8"],
+      request: async () => response("https://example.com/", "ok", undefined, overrides),
+    };
+    await assert.rejects(createRuntimeSafetyProbe(transport)(), (error: unknown) =>
+      error instanceof Error && "stage" in error && error.stage === stage &&
+      "code" in error && error.code === code);
+  }
+});

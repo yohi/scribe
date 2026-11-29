@@ -343,7 +343,7 @@ export function isPublicAddress(address: string): boolean {
   }
 }
 
-function sameAddress(left: string, right: string): boolean {
+export function sameAddress(left: string, right: string): boolean {
   try {
     return ipaddr.process(left).toString() === ipaddr.process(right).toString();
   } catch {
@@ -387,6 +387,14 @@ function snapshotCrawlRequest(request: CrawlRequest): CrawlRequest {
   };
 }
 
+export class PinnedHttpsTransportError extends Error {
+  readonly stage: "tls_connect" | "tls_verification" | "peer_verification" | "http_request" | "response_body";
+  constructor(stage: PinnedHttpsTransportError["stage"]) {
+    super("pinned HTTPS transport failed: " + stage);
+    this.stage = stage;
+  }
+}
+
 export class NodePinnedHttpsTransport implements GuardedHttpTransport {
   async resolve(hostname: string): Promise<readonly string[]> {
     const addresses = await lookup(hostname, { all: true, verbatim: true });
@@ -400,11 +408,12 @@ export class NodePinnedHttpsTransport implements GuardedHttpTransport {
       const pinnedAddress = options.pinnedAddress;
       const family = ipaddr.parse(pinnedAddress).kind() === "ipv4" ? 4 : 6;
       let connectionCallbackCalled = false;
+      let secureConnectionEstablished = false;
 
       agent.createConnection = ((_, callback) => {
         if (options.signal.aborted) {
           connectionCallbackCalled = true;
-          callback?.(new Error("TLS connection aborted before connect"));
+          callback?.(new PinnedHttpsTransportError("tls_connect"));
           return undefined;
         }
         const socket = tlsConnect({
@@ -423,19 +432,24 @@ export class NodePinnedHttpsTransport implements GuardedHttpTransport {
           }
           if (!socket.destroyed) socket.destroy(error);
         };
-        const onAbort = () => failConnection(new Error("TLS connection aborted by request deadline"));
+        const onAbort = () => failConnection(new PinnedHttpsTransportError("tls_connect"));
         options.signal.addEventListener("abort", onAbort, { once: true });
         socket.once("close", () => options.signal.removeEventListener("abort", onAbort));
         socket.once("secureConnect", () => {
-          if (!socket.authorized || !sameAddress(socket.remoteAddress ?? "", pinnedAddress)) {
-            failConnection(new Error("TLS connection peer did not match the pinned public IP"));
+          if (!socket.authorized) {
+            failConnection(new PinnedHttpsTransportError("tls_verification"));
+            return;
+          }
+          if (!sameAddress(socket.remoteAddress ?? "", pinnedAddress)) {
+            failConnection(new PinnedHttpsTransportError("peer_verification"));
             return;
           }
           if (connectionCallbackCalled) return;
           connectionCallbackCalled = true;
+          secureConnectionEstablished = true;
           callback?.(null, socket);
         });
-        socket.once("error", failConnection);
+        socket.once("error", () => failConnection(new PinnedHttpsTransportError("tls_connect")));
         return undefined;
       }) as typeof agent.createConnection;
 
@@ -450,23 +464,33 @@ export class NodePinnedHttpsTransport implements GuardedHttpTransport {
         },
         maxHeaderSize: 16 * 1024,
       }, (response) => {
+        // Snapshot the authenticated peer before body completion can detach/close the socket.
+        const socket = response.socket;
+        const remoteAddress = socket?.remoteAddress ?? "";
+        const tlsAuthorized = !!socket && "authorized" in socket && Boolean(socket.authorized);
+        if (!tlsAuthorized || !sameAddress(remoteAddress, pinnedAddress)) {
+          response.destroy();
+          agent.destroy();
+          reject(new PinnedHttpsTransportError(tlsAuthorized ? "peer_verification" : "tls_verification"));
+          return;
+        }
         void readResponse(response, options.maxBytes).then(
           (body) => {
-            const socket = response.socket;
             resolve({
               status: response.statusCode ?? 0,
               headers: headersToRecord(response),
               body,
-              remoteAddress: socket.remoteAddress ?? "",
-              tlsAuthorized: "authorized" in socket && Boolean(socket.authorized),
+              remoteAddress,
+              tlsAuthorized,
             });
           },
-          reject,
+          () => reject(new PinnedHttpsTransportError("response_body")),
         ).finally(() => agent.destroy());
       });
       request.once("error", (error) => {
         agent.destroy();
-        reject(error);
+        reject(error instanceof PinnedHttpsTransportError ? error :
+          new PinnedHttpsTransportError(secureConnectionEstablished ? "http_request" : "tls_connect"));
       });
       request.end();
     });
