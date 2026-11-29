@@ -51,6 +51,7 @@ export interface GuardedHttpProviderOptions {
   runtimeSafetyVerified?: boolean;
   consumeOnce?: ConsumeOnceAuthorization;
   jobTimeoutMs?: number;
+  maxResponseBytes?: number;
 }
 
 interface QueuedUrl {
@@ -78,6 +79,7 @@ export class GuardedHttpProvider implements CrawlProvider {
   private readonly runtimeSafetyVerified: boolean;
   private readonly consumeOnce: ConsumeOnceAuthorization;
   private readonly jobTimeoutMs: number;
+  private readonly maxResponseBytes: number;
   private hasSubmitted = false;
   private jobId?: string;
   private result?: CompletedJob;
@@ -93,9 +95,14 @@ export class GuardedHttpProvider implements CrawlProvider {
     this.runtimeSafetyVerified = options.runtimeSafetyVerified ?? false;
     this.consumeOnce = options.consumeOnce ?? DENY_CONSUME_ONCE;
     this.jobTimeoutMs = options.jobTimeoutMs ?? MAX_CRAWL_JOB_DURATION_MS;
+    this.maxResponseBytes = options.maxResponseBytes ?? MAX_PROVIDER_RESPONSE_BYTES;
     if (!Number.isInteger(this.jobTimeoutMs) || this.jobTimeoutMs < 1 ||
       this.jobTimeoutMs > MAX_CRAWL_JOB_DURATION_MS) {
       throw new Error(`job deadline must be between 1 and ${MAX_CRAWL_JOB_DURATION_MS} ms`);
+    }
+    if (!Number.isInteger(this.maxResponseBytes) || this.maxResponseBytes < 1 ||
+      this.maxResponseBytes > MAX_PROVIDER_RESPONSE_BYTES) {
+      throw new Error(`response byte limit must be between 1 and ${MAX_PROVIDER_RESPONSE_BYTES}`);
     }
   }
 
@@ -249,7 +256,7 @@ export class GuardedHttpProvider implements CrawlProvider {
         response = await withAbort(
           this.transport.request(target, {
             pinnedAddress,
-            maxBytes: MAX_PROVIDER_RESPONSE_BYTES,
+            maxBytes: this.maxResponseBytes,
             signal: controller.signal,
           }),
           controller.signal,
@@ -380,7 +387,7 @@ function snapshotCrawlRequest(request: CrawlRequest): CrawlRequest {
   };
 }
 
-class NodePinnedHttpsTransport implements GuardedHttpTransport {
+export class NodePinnedHttpsTransport implements GuardedHttpTransport {
   async resolve(hostname: string): Promise<readonly string[]> {
     const addresses = await lookup(hostname, { all: true, verbatim: true });
     return addresses.map(({ address }) => address);

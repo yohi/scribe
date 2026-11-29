@@ -8,8 +8,13 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1179.0",
+    "@neon/functions": "0.11.0",
     "ipaddr.js": "2.5.0",
     "node-html-markdown": "2.0.0",
-    "parse5": "8.1.1"
+    "parse5": "8.1.1",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1"
   }
 }
