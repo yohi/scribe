@@ -17,7 +17,17 @@ const ownerIdentity = "owner@example.com";
 const commitSha = "0123456789abcdef0123456789abcdef01234567";
 const now = "2026-11-30T12:00:00.000Z";
 const licenseBytes = new TextEncoder().encode("MIT License\n\nCopyright 2026 Fixture Authors.\n");
-const markdownBytes = new TextEncoder().encode("# Offline fixture\n\nStored without execution.\n");
+const documentPaths = [
+  "README.md",
+  "docs/guide.md",
+  "docs/install.md",
+  "docs/config.md",
+  "docs/reference.md",
+];
+const markdownByPath = new Map(documentPaths.map((path, index) => [
+  path,
+  new TextEncoder().encode(`# Offline fixture ${index + 1}\n\nStored without execution.\n`),
+]));
 const objects = new Map<string, Uint8Array>();
 const budgetReservations = new Map<string, { budgetKey: string; amount: number; state: string }>();
 const objectReceipts = new Map<string, { sha256: string; committed_at: string | null }>();
@@ -90,8 +100,8 @@ test("personal flow registers authorizes acquires snapshots browses and exports"
         owner: "example",
         repository: "handbook",
         ref: "main",
-        paths: ["README.md"],
-        maxDocuments: 1,
+        paths: documentPaths,
+        maxDocuments: 5,
       }),
     }),
     edgeEnvironment(),
@@ -107,7 +117,12 @@ test("personal flow registers authorizes acquires snapshots browses and exports"
     ownerRequest(`/api/v1/sources/${sourceId}/permission`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ permissionStatus: "granted", rightsStatus: "confirmed" }),
+      body: JSON.stringify({
+        permissionStatus: "granted",
+        rightsStatus: "confirmed",
+        expectedConfigRevision: registered.configRevision,
+        expectedCompatibilityFingerprint: registered.compatibilityFingerprint,
+      }),
     }),
     edgeEnvironment(),
   );
@@ -129,12 +144,26 @@ test("personal flow registers authorizes acquires snapshots browses and exports"
   const snapshotId = String(sync.snapshotId);
   const jobId = String(sync.jobId);
   assert.equal(sync.status, "complete");
-  assert.equal(transportRequests.length, 3, "commit, license, and one selected document only");
+  assert.equal(transportRequests.length, 7, "commit, license, and five selected documents only");
   assert.ok(requestOrder.indexOf("budget:global:github_https") <
     requestOrder.findIndex((entry) => entry.startsWith("https://api.github.com/")));
-  assert.ok([...budgetReservations.values()].filter((reservation) =>
-    reservation.budgetKey === "global:github_https").length === 3);
-  assert.ok([...objects.keys()].every((key) => key.startsWith(`phase2/snapshots/${snapshotId}/`)));
+  assert.equal([...budgetReservations.values()].filter((reservation) =>
+    reservation.budgetKey === "global:github_https").length, 7);
+  assert.deepEqual([...objects.keys()].sort(), [
+    `phase2/snapshots/${snapshotId}/bundle.zip`,
+    `phase2/snapshots/${snapshotId}/receipt.json`,
+  ].sort());
+  const duplicateSyncResponse = await edgeWorker.fetch(
+    ownerRequest(`/api/v1/sources/${sourceId}/sync`, {
+      method: "POST",
+      headers: { "idempotency-key": "offline-run-1" },
+    }),
+    edgeEnvironment(),
+  );
+  assert.equal(duplicateSyncResponse.status, 202);
+  assert.equal((await duplicateSyncResponse.json() as Record<string, unknown>).replayed, true);
+  assert.equal(transportRequests.length, 7);
+  assert.equal(budgetState.get("global:jobs")?.reserved, 1);
 
   const jobResponse = await edgeWorker.fetch(
     ownerRequest(`/api/v1/jobs/${jobId}`),
@@ -169,26 +198,28 @@ test("personal flow registers authorizes acquires snapshots browses and exports"
     documents: Array<{ id: string; sourcePath: string; sha256: string; sizeBytes: number }>;
   };
   assert.equal(documentsResult.snapshotId, snapshotId);
-  assert.equal(documentsResult.documents.length, 1);
-  const document = documentsResult.documents[0]!;
-  assert.equal(document.sourcePath, "README.md");
-
-  const documentResponse = await edgeWorker.fetch(
-    ownerRequest(`/api/v1/snapshots/${snapshotId}/documents/${document.id}`),
-    edgeEnvironment(),
-  );
-  const documentBytes = new Uint8Array(await documentResponse.arrayBuffer());
-  assert.equal(documentResponse.status, 200);
-  assert.equal(sha256(documentBytes), document.sha256);
-  assert.equal(document.sha256, sha256(markdownBytes));
-  assert.equal(documentBytes.byteLength, document.sizeBytes);
+  assert.equal(documentsResult.documents.length, 5);
+  for (const document of documentsResult.documents) {
+    const documentResponse = await edgeWorker.fetch(
+      ownerRequest(`/api/v1/snapshots/${snapshotId}/documents/${document.id}`),
+      edgeEnvironment(),
+    );
+    const documentBytes = new Uint8Array(await documentResponse.arrayBuffer());
+    assert.equal(documentResponse.status, 200);
+    assert.equal(sha256(documentBytes), document.sha256);
+    assert.deepEqual(documentBytes, markdownByPath.get(document.sourcePath));
+    assert.equal(documentBytes.byteLength, document.sizeBytes);
+  }
 
   const combinedResponse = await edgeWorker.fetch(
     ownerRequest(`/api/v1/snapshots/${snapshotId}/artifacts/combined`),
     edgeEnvironment(),
   );
   const combinedBytes = new Uint8Array(await combinedResponse.arrayBuffer());
-  const expectedCombined = `<!-- Source: https://raw.githubusercontent.com/example/handbook/${commitSha}/README.md -->\n\n${new TextDecoder().decode(markdownBytes).trimEnd()}\n`;
+  const expectedCombined = `${documentsResult.documents.map((document) =>
+    `<!-- Source: https://raw.githubusercontent.com/example/handbook/${commitSha}/${document.sourcePath} -->\n\n` +
+    new TextDecoder().decode(markdownByPath.get(document.sourcePath)!).trimEnd()
+  ).join("\n\n---\n\n")}\n`;
   assert.deepEqual(combinedBytes, new TextEncoder().encode(expectedCombined));
   assert.equal(sha256(combinedBytes), sha256(new TextEncoder().encode(expectedCombined)));
 
@@ -203,7 +234,7 @@ test("personal flow registers authorizes acquires snapshots browses and exports"
   };
   assert.equal(manifest.snapshot_id, snapshotId);
   assert.equal(sha256(manifestBytes), snapshot.manifestSha256);
-  assert.equal(manifest.documents[0]?.content_sha256, document.sha256);
+  assert.equal(manifest.documents[0]?.content_sha256, documentsResult.documents[0]?.sha256);
 
   const zipResponse = await edgeWorker.fetch(
     ownerRequest(`/api/v1/snapshots/${snapshotId}/artifacts/zip`),
@@ -212,34 +243,124 @@ test("personal flow registers authorizes acquires snapshots browses and exports"
   const zipBytes = new Uint8Array(await zipResponse.arrayBuffer());
   const zipFiles = readStoredZip(zipBytes);
   assert.equal(sha256(zipBytes), sha256(new Uint8Array(objects.get(`phase2/snapshots/${snapshotId}/bundle.zip`)!)));
-  assert.deepEqual(zipFiles.get(documentPath(manifest.documents[0]!.id)), documentBytes);
   assert.deepEqual(zipFiles.get("manifest.json"), manifestBytes);
   const checksums = new TextDecoder().decode(zipFiles.get("SHA256SUMS"));
-  assert.match(checksums, new RegExp(`${document.sha256}  ${documentPath(manifest.documents[0]!.id)}`));
+  for (const document of manifest.documents) {
+    const bytes = zipFiles.get(document.path);
+    assert.ok(bytes);
+    assert.match(checksums, new RegExp(`${document.content_sha256}  ${document.path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  }
   assert.equal(requestOrder.some((entry) => entry.includes("https://") && !entry.startsWith("budget:")), true);
 
-  failNextGitHubRequest = true;
-  const failedSyncResponse = await edgeWorker.fetch(
+  const displayOnlyUpdate = await edgeWorker.fetch(
+    ownerRequest(`/api/v1/sources/${sourceId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        displayName: "Renamed handbook",
+        owner: "example",
+        repository: "handbook",
+        ref: "main",
+        paths: documentPaths,
+        maxDocuments: 5,
+        expectedConfigRevision: registered.configRevision,
+        expectedCompatibilityFingerprint: registered.compatibilityFingerprint,
+      }),
+    }),
+    edgeEnvironment(),
+  );
+  const stillAuthorized = await displayOnlyUpdate.json() as Record<string, unknown>;
+  assert.equal(displayOnlyUpdate.status, 200);
+  assert.equal(stillAuthorized.permissionStatus, "granted");
+  assert.equal(stillAuthorized.configRevision, registered.configRevision);
+
+  const changedPaths = [...documentPaths.slice(0, -1), "docs/new.md"];
+  markdownByPath.set("docs/new.md", new TextEncoder().encode("# Updated fixture\n"));
+  const scopeUpdate = await edgeWorker.fetch(
+    ownerRequest(`/api/v1/sources/${sourceId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        displayName: "Renamed handbook",
+        owner: "example",
+        repository: "handbook",
+        ref: "main",
+        paths: changedPaths,
+        maxDocuments: 5,
+        expectedConfigRevision: registered.configRevision,
+        expectedCompatibilityFingerprint: registered.compatibilityFingerprint,
+      }),
+    }),
+    edgeEnvironment(),
+  );
+  const needsReapproval = await scopeUpdate.json() as Record<string, unknown>;
+  assert.equal(scopeUpdate.status, 200);
+  assert.equal(needsReapproval.permissionStatus, "pending");
+  assert.equal(needsReapproval.rightsStatus, "unknown");
+  assert.equal(needsReapproval.configRevision, 2);
+
+  const blockedSync = await edgeWorker.fetch(
+    ownerRequest(`/api/v1/sources/${sourceId}/sync`, {
+      method: "POST",
+      headers: { "idempotency-key": "must-reapprove" },
+    }),
+    edgeEnvironment(),
+  );
+  assert.equal(blockedSync.status, 403);
+  assert.equal(transportRequests.length, 7);
+  const staleApproval = await edgeWorker.fetch(
+    ownerRequest(`/api/v1/sources/${sourceId}/permission`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        permissionStatus: "granted",
+        rightsStatus: "confirmed",
+        expectedConfigRevision: registered.configRevision,
+        expectedCompatibilityFingerprint: registered.compatibilityFingerprint,
+      }),
+    }),
+    edgeEnvironment(),
+  );
+  assert.equal(staleApproval.status, 409);
+  assert.equal(transportRequests.length, 7);
+  const reapproval = await edgeWorker.fetch(
+    ownerRequest(`/api/v1/sources/${sourceId}/permission`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        permissionStatus: "granted",
+        rightsStatus: "confirmed",
+        expectedConfigRevision: needsReapproval.configRevision,
+        expectedCompatibilityFingerprint: needsReapproval.compatibilityFingerprint,
+      }),
+    }),
+    edgeEnvironment(),
+  );
+  assert.equal(reapproval.status, 200);
+
+  const secondSyncResponse = await edgeWorker.fetch(
     ownerRequest(`/api/v1/sources/${sourceId}/sync`, {
       method: "POST",
       headers: { "idempotency-key": "offline-run-2" },
     }),
     edgeEnvironment(),
   );
-  assert.equal(failedSyncResponse.status, 502);
-  const failedSync = await failedSyncResponse.json() as Record<string, unknown>;
-  assert.equal(failedSync.error, "acquisition_failed");
-  assert.equal(typeof failedSync.jobId, "string");
-  const failedJobResponse = await edgeWorker.fetch(
-    ownerRequest(`/api/v1/jobs/${String(failedSync.jobId)}`),
-    edgeEnvironment(),
-  );
-  const failedJob = await failedJobResponse.json() as Record<string, unknown>;
-  assert.equal(failedJob.status, "failed");
-  assert.equal(failedJob.errorCode, "acquisition_failed");
-  const afterFailure = await edgeWorker.fetch(ownerRequest("/api/v1/sources"), edgeEnvironment());
-  const sourcesAfterFailure = await afterFailure.json() as Array<Record<string, unknown>>;
-  assert.equal(sourcesAfterFailure[0]?.latestSnapshotId, snapshotId);
+  assert.equal(secondSyncResponse.status, 202);
+  const secondSync = await secondSyncResponse.json() as Record<string, unknown>;
+  assert.equal(secondSync.status, "complete");
+  assert.notEqual(secondSync.snapshotId, snapshotId);
+  assert.equal(transportRequests.length, 14);
+  assert.equal([...budgetReservations.values()].filter((reservation) =>
+    reservation.budgetKey === "global:github_https").length, 14);
+  assert.equal(budgetState.get("global:object_puts")?.reserved, 4);
+  assert.equal(budgetState.get("global:object_gets")?.reserved, 22);
+  assert.equal(budgetState.get("global:jobs")?.reserved, 2);
+  assert.ok(budgetState.get("global:object_puts")!.reserved <= 10);
+  assert.ok(budgetState.get("global:object_gets")!.reserved <= 40);
+  assert.equal([...objects.keys()].length, 4);
+  const latestResponse = await edgeWorker.fetch(ownerRequest("/api/v1/sources"), edgeEnvironment());
+  const latestSources = await latestResponse.json() as Array<Record<string, unknown>>;
+  assert.equal(latestSources[0]?.latestSnapshotId, secondSync.snapshotId);
 });
 
 function createFixtureGitHubTransport(failRequest: () => boolean): GuardedHttpTransport {
@@ -262,10 +383,9 @@ function createFixtureGitHubTransport(failRequest: () => boolean): GuardedHttpTr
         contentType = "application/json";
       } else if (url.pathname.endsWith("/LICENSE")) {
         body = licenseBytes;
-      } else if (url.pathname.endsWith("/README.md")) {
-        body = markdownBytes;
       } else {
-        body = new TextEncoder().encode("not found");
+        const path = decodeURIComponent(url.pathname.split(`/${commitSha}/`)[1] ?? "");
+        body = markdownByPath.get(path) ?? new TextEncoder().encode("not found");
       }
       return {
         status: 200,
@@ -326,10 +446,15 @@ function createMemorySql(): SqlExecutor {
         const row = sources.get(String(values[0]));
         if (!row) return { rows: [] };
         if (statement.includes("set permission_status")) {
+          if (Number(row.config_revision) !== Number(values[4]) ||
+            row.compatibility_fingerprint !== values[5]) return { rows: [] };
           row.permission_status = values[1];
           row.rights_status = values[2];
           row.permission_changed_by = values[3];
         } else {
+          if (Number(row.config_revision) !== Number(values[8]) ||
+            row.compatibility_fingerprint !== values[9]) return { rows: [] };
+          const fingerprintChanged = row.compatibility_fingerprint !== values[7];
           row.display_name = values[1];
           row.github_owner = values[2];
           row.github_repository = values[3];
@@ -337,27 +462,52 @@ function createMemorySql(): SqlExecutor {
           row.paths = values[5];
           row.max_documents = values[6];
           row.compatibility_fingerprint = values[7];
-          row.config_revision = Number(row.config_revision) + 1;
+          if (fingerprintChanged) {
+            row.config_revision = Number(row.config_revision) + 1;
+            row.permission_status = "pending";
+            row.rights_status = "unknown";
+          }
         }
         row.updated_at = now;
         return { rows: [row] };
       }
-      if (statement.startsWith("insert into scribe_phase2_jobs")) {
-        const source = sources.get(String(values[1]));
-        if (!source || source.permission_status !== "granted" ||
-          [...jobs.values()].some((job) =>
-            job.source_id === values[1] && ["queued", "running"].includes(String(job.status)))) {
-          return { rows: [] };
-        }
-        const row = jobRow({
-          job_id: values[0],
-          source_id: values[1],
-          idempotency_key: values[2],
-          config_revision: values[3],
-          compatibility_fingerprint: values[4],
+      if (statement.startsWith("with authorized_source as materialized") &&
+        statement.includes("locked_budget as materialized")) {
+        const [jobId, sourceId, idempotencyKey, revision, fingerprint, reservationId] = values;
+        const source = sources.get(String(sourceId));
+        if (!source || source.permission_status !== "granted" || source.rights_status !== "confirmed" ||
+          Number(source.config_revision) !== Number(revision) ||
+          source.compatibility_fingerprint !== fingerprint) return { rows: [] };
+        if ([...jobs.values()].some((job) =>
+          job.source_id === sourceId && job.idempotency_key === idempotencyKey
+        )) return { rows: [] };
+        if ([...jobs.values()].some((job) =>
+          job.source_id === sourceId && ["queued", "running"].includes(String(job.status))
+        )) return { rows: [] };
+        const budget = budgetState.get("global:jobs")!;
+        if (budget.reserved + budget.committed + 1 > budget.limit ||
+          budgetReservations.has(String(reservationId))) return { rows: [] };
+        budgetReservations.set(String(reservationId), {
+          budgetKey: "global:jobs",
+          amount: 1,
+          state: "reserved",
         });
-        jobs.set(String(row.job_id), row);
+        budget.reserved += 1;
+        const row = jobRow({
+          job_id: jobId,
+          source_id: sourceId,
+          idempotency_key: idempotencyKey,
+          config_revision: revision,
+          compatibility_fingerprint: fingerprint,
+        });
+        jobs.set(String(jobId), row);
         return { rows: [row] };
+      }
+      if (statement.startsWith("select * from scribe_phase2_jobs where source_id")) {
+        const row = [...jobs.values()].find((job) =>
+          job.source_id === values[0] && job.idempotency_key === values[1]
+        );
+        return { rows: row ? [row] : [] };
       }
       if (statement.startsWith("select * from scribe_phase2_jobs where")) {
         const row = jobs.get(String(values[0]));
@@ -371,14 +521,21 @@ function createMemorySql(): SqlExecutor {
         row.updated_at = now;
         return { rows: [row] };
       }
-      if (statement.startsWith("with locked as materialized")) {
-        const [budgetKey, reservationId, amount, limit] = values.map(String);
+      if (statement.startsWith("with authorized_source as materialized")) {
+        const [budgetKey, reservationId, amountValue, limitValue, sourceId, revision, fingerprint] = values;
+        const amount = Number(amountValue);
+        const limit = Number(limitValue);
         const state = budgetState.get(budgetKey);
-        if (!state || state.limit !== Number(limit) ||
-          state.reserved + state.committed + Number(amount) > state.limit ||
-          budgetReservations.has(reservationId)) return { rows: [] };
-        budgetReservations.set(reservationId, { budgetKey, amount: Number(amount), state: "reserved" });
-        state.reserved += Number(amount);
+        const source = sourceId === null ? null : sources.get(String(sourceId));
+        if (!state || state.limit !== limit ||
+          state.reserved + state.committed + amount > state.limit ||
+          budgetReservations.has(String(reservationId)) ||
+          (sourceId !== null && (!source || source.permission_status !== "granted" ||
+            source.rights_status !== "confirmed" ||
+            Number(source.config_revision) !== Number(revision) ||
+            source.compatibility_fingerprint !== fingerprint))) return { rows: [] };
+        budgetReservations.set(String(reservationId), { budgetKey, amount, state: "reserved" });
+        state.reserved += amount;
         requestOrder.push(`budget:${budgetKey}`);
         return { rows: [{ used_count: state.reserved + state.committed }] };
       }
@@ -426,11 +583,24 @@ function createMemorySql(): SqlExecutor {
         snapshots.set(String(snapshotId), row);
         return { rows: [row] };
       }
-      if (statement.startsWith("update scribe_phase2_snapshots")) {
-        const row = snapshots.get(String(values[0]));
-        if (!row || row.status !== "staged" || row.receipt_sha256 !== values[1]) return { rows: [] };
-        row.status = "committed";
-        return { rows: [row] };
+      if (statement.startsWith("with eligible as materialized")) {
+        const [sourceId, jobId, snapshotId, parentId, revision, fingerprint, receiptSha] = values;
+        const source = sources.get(String(sourceId));
+        const job = jobs.get(String(jobId));
+        const snapshot = snapshots.get(String(snapshotId));
+        if (!source || !job || !snapshot || source.latest_snapshot_id !== parentId ||
+          Number(source.config_revision) !== Number(revision) ||
+          source.compatibility_fingerprint !== fingerprint ||
+          source.permission_status !== "granted" || source.rights_status !== "confirmed" ||
+          job.status !== "running" || Number(job.config_revision) !== Number(revision) ||
+          job.compatibility_fingerprint !== fingerprint || snapshot.status !== "staged" ||
+          snapshot.parent_snapshot_id !== parentId || snapshot.receipt_sha256 !== receiptSha ||
+          snapshot.coverage_status !== "complete" ||
+          snapshot.compatibility_fingerprint !== fingerprint) return { rows: [] };
+        snapshot.status = "committed";
+        job.status = "complete";
+        source.latest_snapshot_id = snapshotId;
+        return { rows: [{ ...snapshot }] };
       }
       if (statement.startsWith("select * from scribe_phase2_snapshots where source_id")) {
         return { rows: [...snapshots.values()].filter((row) => row.source_id === values[0]) };
@@ -438,18 +608,6 @@ function createMemorySql(): SqlExecutor {
       if (statement.startsWith("select * from scribe_phase2_snapshots where")) {
         const row = snapshots.get(String(values[0]));
         return { rows: row ? [row] : [] };
-      }
-      if (statement.startsWith("update scribe_phase2_sources as source")) {
-        const source = sources.get(String(values[0]));
-        const snapshot = snapshots.get(String(values[1]));
-        const job = snapshot && jobs.get(String(snapshot.job_id));
-        if (!source || !snapshot || !job || snapshot.status !== "committed" ||
-          snapshot.coverage_status !== "complete" ||
-          snapshot.compatibility_fingerprint !== source.compatibility_fingerprint ||
-          source.permission_status !== "granted" || source.rights_status !== "confirmed" ||
-          job.status !== "complete") return { rows: [] };
-        source.latest_snapshot_id = snapshot.snapshot_id;
-        return { rows: [{ latest_snapshot_id: snapshot.snapshot_id }] };
       }
       throw new Error(`unhandled fixture SQL: ${statement}`);
     },
@@ -520,10 +678,6 @@ function edgeEnvironment() {
     NEON_FUNCTION_ORIGIN: "https://branch.neon.tech",
     NEON_SERVICE_TOKEN: serviceToken,
   };
-}
-
-function documentPath(documentId: string): string {
-  return `documents/${documentId}.md`;
 }
 
 function sha256(bytes: Uint8Array): string {

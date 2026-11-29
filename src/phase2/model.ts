@@ -35,6 +35,8 @@ export interface UpdatePhase2Source {
   ref: string;
   paths: string[];
   maxDocuments: number;
+  expectedConfigRevision: number;
+  expectedCompatibilityFingerprint: string;
 }
 
 export interface NewPhase2Job {
@@ -44,6 +46,10 @@ export interface NewPhase2Job {
   configRevision: number;
   compatibilityFingerprint: string;
 }
+
+export type Phase2JobClaim =
+  | { outcome: "created" | "existing"; job: Phase2Job }
+  | { outcome: "conflict" | "budget_exhausted" | "unauthorized" };
 
 export interface Phase2Job {
   jobId: string;
@@ -70,6 +76,16 @@ export interface NewPhase2Snapshot {
   objectReceiptSha256: string;
 }
 
+export interface FinalizePhase2Snapshot {
+  sourceId: string;
+  jobId: string;
+  snapshotId: string;
+  expectedParentSnapshotId: string | null;
+  configRevision: number;
+  compatibilityFingerprint: string;
+  receiptSha256: string;
+}
+
 export interface Phase2Snapshot extends NewPhase2Snapshot {
   status: SnapshotStatus;
   createdAt: string;
@@ -80,6 +96,11 @@ export interface BudgetReservation {
   budgetKey: string;
   amount: number;
   limit: number;
+  authorization?: {
+    sourceId: string;
+    configRevision: number;
+    compatibilityFingerprint: string;
+  };
 }
 
 export interface SourceRepository {
@@ -92,11 +113,13 @@ export interface SourceRepository {
     permissionStatus: PermissionStatus,
     rightsStatus: RightsStatus,
     changedBy: string,
+    expectedConfigRevision: number,
+    expectedCompatibilityFingerprint: string,
   ): Promise<SourceRecord>;
 }
 
 export interface JobRepository {
-  createJob(input: NewPhase2Job): Promise<Phase2Job>;
+  claimJob(input: NewPhase2Job): Promise<Phase2JobClaim>;
   getJob(jobId: string): Promise<Phase2Job | null>;
   updateJob(jobId: string, status: Phase2JobStatus, errorCode?: string | null): Promise<Phase2Job>;
 }
@@ -104,8 +127,7 @@ export interface JobRepository {
 export interface SnapshotRepository {
   createSnapshot(input: NewPhase2Snapshot): Promise<Phase2Snapshot>;
   getSnapshot(snapshotId: string): Promise<Phase2Snapshot | null>;
-  commitSnapshot(snapshotId: string, receiptSha256: string): Promise<Phase2Snapshot>;
-  promoteSnapshot(sourceId: string, snapshotId: string): Promise<void>;
+  finalizeSnapshot(input: FinalizePhase2Snapshot): Promise<Phase2Snapshot>;
   listSnapshots(sourceId: string): Promise<Phase2Snapshot[]>;
 }
 

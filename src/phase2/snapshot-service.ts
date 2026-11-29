@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { createStoredZip } from "../phase1/zip.ts";
-import type { GitHubDocumentSourceResult } from "../phase1/github-document-provider.ts";
+import { createStoredZip, readStoredZip } from "../phase1/zip.ts";
+import {
+  identifyGitHubLicense,
+  type GitHubDocumentSourceResult,
+} from "../phase1/github-document-provider.ts";
 import type {
   BudgetRepository,
   JobRepository,
@@ -76,38 +79,37 @@ export class SnapshotService {
     if (expectedPaths.some((path, index) => path !== receivedPaths[index])) {
       throw new Error("GitHub result does not match the complete registered path set");
     }
-    const licenseIdentity = identifyLicense(result.license.content);
+    const licenseIdentity = identifyGitHubLicense(result.license.content);
     if (licenseIdentity === "unknown") throw new Error("source license identity is unknown");
 
     const createdAt = this.now().toISOString();
     const snapshotId = randomUUID();
     const files = await buildSnapshotFiles(source, result, snapshotId, currentSource.latestSnapshotId, createdAt, licenseIdentity);
     const zipBytes = await createStoredZip(files);
-    const artifacts = new Map(files);
-    artifacts.set("bundle.zip", zipBytes);
     const objectPrefix = `phase2/snapshots/${snapshotId}`;
-    const documentLookup = new Map<string, { objectKey: string; sha256: string }>();
-    const receiptFiles: Record<string, { sha256: string; sizeBytes: number }> = {};
-
-    for (const [path, bytes] of artifacts) {
-      const objectKey = `${objectPrefix}/${path}`;
-      const digest = sha256(bytes);
-      await this.storage.put(objectKey, bytes, contentTypeFor(path));
-      receiptFiles[objectKey] = { sha256: digest, sizeBytes: bytes.byteLength };
-      if (path.startsWith("documents/")) {
-        documentLookup.set(path.slice("documents/".length, -".md".length), { objectKey, sha256: digest });
+    const bundleKey = `${objectPrefix}/bundle.zip`;
+    const documentLookup: Record<string, { path: string; sha256: string }> = {};
+    for (const [path, bytes] of files) {
+      if (path.startsWith("documents/") && path.endsWith(".md")) {
+        documentLookup[path.slice("documents/".length, -".md".length)] = { path, sha256: sha256(bytes) };
       }
     }
 
     const receipt = {
-      schema_version: 1,
+      schema_version: 2,
       snapshot_id: snapshotId,
-      files: receiptFiles,
-      documents: Object.fromEntries(documentLookup),
+      bundle: { object_key: bundleKey, sha256: sha256(zipBytes), size_bytes: zipBytes.byteLength },
+      files: Object.fromEntries([...files].map(([path, bytes]) =>
+        [path, { sha256: sha256(bytes), size_bytes: bytes.byteLength }]
+      )),
+      documents: documentLookup,
     };
     const receiptBytes = encoder.encode(`${JSON.stringify(receipt, null, 2)}\n`);
     const receiptSha256 = sha256(receiptBytes);
-    await this.storage.put(`${objectPrefix}/receipt.json`, receiptBytes, "application/json");
+    await this.storage.putBatch([
+      { key: bundleKey, bytes: zipBytes, contentType: "application/zip" },
+      { key: `${objectPrefix}/receipt.json`, bytes: receiptBytes, contentType: "application/json" },
+    ]);
 
     const manifestSha256 = sha256(files.get("manifest.json")!);
     const snapshotInput: NewPhase2Snapshot = {
@@ -122,14 +124,34 @@ export class SnapshotService {
       manifestSha256,
       objectReceiptSha256: receiptSha256,
     };
-    const staged = await this.snapshots.createSnapshot(snapshotInput);
-    const committed = await this.snapshots.commitSnapshot(snapshotId, receiptSha256);
-    if (committed.status !== "committed" || staged.snapshotId !== committed.snapshotId) {
-      throw new Error("snapshot receipt commit was not confirmed");
+    await this.snapshots.createSnapshot(snapshotInput);
+    try {
+      return await this.snapshots.finalizeSnapshot({
+        sourceId: source.sourceId,
+        jobId,
+        snapshotId,
+        expectedParentSnapshotId: currentSource.latestSnapshotId,
+        configRevision: currentSource.configRevision,
+        compatibilityFingerprint: currentSource.compatibilityFingerprint,
+        receiptSha256,
+      });
+    } catch (error) {
+      try {
+        const [persistedSnapshot, persistedJob, persistedSource] = await Promise.all([
+          this.snapshots.getSnapshot(snapshotId),
+          this.jobs.getJob(jobId),
+          this.sources.getSource(source.sourceId),
+        ]);
+        if (persistedSnapshot?.status === "committed" &&
+          persistedJob?.status === "complete" &&
+          persistedSource?.latestSnapshotId === snapshotId) {
+          return persistedSnapshot;
+        }
+      } catch {
+        throw new Error("snapshot publication state is unknown");
+      }
+      throw error;
     }
-    await this.jobs.updateJob(jobId, "complete");
-    await this.snapshots.promoteSnapshot(source.sourceId, snapshotId);
-    return committed;
   }
 
   async readArtifact(
@@ -140,51 +162,156 @@ export class SnapshotService {
     const snapshot = await this.snapshots.getSnapshot(snapshotId);
     if (!snapshot || snapshot.status !== "committed") throw new Error("snapshot is unavailable");
     const prefix = `phase2/snapshots/${snapshotId}`;
-    const receiptBytes = await this.storage.get(`${prefix}/receipt.json`);
+    const receiptKey = `${prefix}/receipt.json`;
+    const bundleKey = `${prefix}/bundle.zip`;
+    const storedObjects = await this.storage.getBatch([receiptKey, bundleKey]);
+    const receiptBytes = storedObjects.get(receiptKey);
     if (!receiptBytes || sha256(receiptBytes) !== snapshot.objectReceiptSha256) {
       throw new Error("snapshot receipt is unavailable or corrupt");
     }
     let receipt: {
+      schema_version?: unknown;
       snapshot_id?: unknown;
-      files?: Record<string, { sha256?: unknown; sizeBytes?: unknown }>;
-      documents?: Record<string, { objectKey?: unknown; sha256?: unknown }>;
+      bundle?: { object_key?: unknown; sha256?: unknown; size_bytes?: unknown };
+      files?: Record<string, { sha256?: unknown; size_bytes?: unknown }>;
+      documents?: Record<string, { path?: unknown; sha256?: unknown }>;
     };
     try {
       receipt = JSON.parse(decoder.decode(receiptBytes));
     } catch {
       throw new Error("snapshot receipt is malformed");
     }
-    if (receipt.snapshot_id !== snapshotId || !receipt.files || !receipt.documents) {
+    if (receipt.schema_version !== 2 || receipt.snapshot_id !== snapshotId ||
+      !receipt.files || !receipt.documents || !receipt.bundle ||
+      receipt.bundle.object_key !== `${prefix}/bundle.zip` ||
+      typeof receipt.bundle.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(receipt.bundle.sha256) ||
+      !Number.isSafeInteger(receipt.bundle.size_bytes)) {
       throw new Error("snapshot receipt identity is invalid");
     }
+    const zipBytes = storedObjects.get(bundleKey);
+    if (!zipBytes || typeof receipt.bundle.size_bytes !== "number" ||
+      zipBytes.byteLength !== receipt.bundle.size_bytes ||
+      sha256(zipBytes) !== receipt.bundle.sha256) {
+      throw new Error("snapshot bundle is unavailable or corrupt");
+    }
+    const bundleFiles = readStoredZip(zipBytes);
+    verifyBundleFiles(bundleFiles, receipt.files, receipt.documents, snapshot.manifestSha256, snapshotId);
 
-    let key: string;
+    let bytes: Uint8Array;
+    let digest: string;
     let fileName: string;
     let contentType: string;
     if (format === "document") {
       if (!documentId || !/^[a-f0-9]{64}$/.test(documentId)) throw new Error("document ID is invalid");
       const document = receipt.documents[documentId];
-      if (!document || typeof document.objectKey !== "string") throw new Error("document is unavailable");
-      key = document.objectKey;
+      if (!document || typeof document.path !== "string" || typeof document.sha256 !== "string") {
+        throw new Error("document is unavailable");
+      }
+      const metadata = receipt.files[document.path];
+      const content = bundleFiles.get(document.path);
+      if (!metadata || !content || metadata.sha256 !== document.sha256) {
+        throw new Error("document is not present in the verified bundle");
+      }
+      bytes = content;
+      digest = document.sha256;
       fileName = `${documentId}.md`;
       contentType = "text/markdown; charset=utf-8";
     } else {
       const path = format === "combined" ? "combined.md" :
         format === "manifest" ? "manifest.json" : "bundle.zip";
-      key = `${prefix}/${path}`;
+      if (format === "zip") {
+        bytes = zipBytes;
+        digest = receipt.bundle.sha256;
+      } else {
+        const metadata = receipt.files[path];
+        const content = bundleFiles.get(path);
+        if (!metadata || !content) throw new Error("artifact is unavailable in the verified bundle");
+        bytes = content;
+        digest = String(metadata.sha256);
+      }
       fileName = path;
       contentType = contentTypeFor(path);
     }
-    const metadata = receipt.files[key];
-    if (!metadata || typeof metadata.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(metadata.sha256)) {
-      throw new Error("artifact is not present in the committed receipt");
+    if (!/^[a-f0-9]{64}$/.test(digest) || sha256(bytes) !== digest) {
+      throw new Error("artifact integrity check failed");
     }
-    const bytes = await this.storage.get(key);
-    if (!bytes || sha256(bytes) !== metadata.sha256) throw new Error("artifact integrity check failed");
-    if (format === "manifest" && sha256(bytes) !== snapshot.manifestSha256) {
+    if (format === "manifest" && digest !== snapshot.manifestSha256) {
       throw new Error("manifest does not match snapshot metadata");
     }
-    return { snapshotId, bytes, sha256: metadata.sha256, contentType, fileName };
+    return { snapshotId, bytes, sha256: digest, contentType, fileName };
+  }
+}
+
+function verifyBundleFiles(
+  bundle: Map<string, Uint8Array>,
+  receiptFiles: Record<string, { sha256?: unknown; size_bytes?: unknown }>,
+  receiptDocuments: Record<string, { path?: unknown; sha256?: unknown }>,
+  manifestDigest: string,
+  snapshotId: string,
+): void {
+  if (bundle.size !== Object.keys(receiptFiles).length) {
+    throw new Error("snapshot bundle entries do not match the receipt");
+  }
+  for (const [path, bytes] of bundle) {
+    const metadata = receiptFiles[path];
+    if (!metadata || metadata.size_bytes !== bytes.byteLength ||
+      typeof metadata.sha256 !== "string" || sha256(bytes) !== metadata.sha256) {
+      throw new Error("snapshot bundle entry failed receipt verification");
+    }
+  }
+  const manifestBytes = bundle.get("manifest.json");
+  if (!manifestBytes || sha256(manifestBytes) !== manifestDigest) {
+    throw new Error("manifest does not match snapshot metadata");
+  }
+  let manifest: {
+    snapshot_id?: unknown;
+    documents?: Array<{
+      id?: unknown;
+      path?: unknown;
+      source_url?: unknown;
+      content_sha256?: unknown;
+    }>;
+  };
+  try {
+    manifest = JSON.parse(decoder.decode(manifestBytes));
+  } catch {
+    throw new Error("snapshot manifest is malformed");
+  }
+  const checksumsBytes = bundle.get("SHA256SUMS");
+  if (!checksumsBytes || !manifest || !Array.isArray(manifest.documents)) {
+    throw new Error("snapshot bundle contract is incomplete");
+  }
+  const checksumEntries = new Map<string, string>();
+  for (const line of decoder.decode(checksumsBytes).trimEnd().split("\n")) {
+    const match = /^([a-f0-9]{64})  (.+)$/.exec(line);
+    if (!match || checksumEntries.has(match[2]!)) throw new Error("snapshot checksum manifest is invalid");
+    checksumEntries.set(match[2]!, match[1]!);
+  }
+  if (manifest.snapshot_id !== snapshotId ||
+    checksumEntries.size !== bundle.size - 1) {
+    throw new Error("snapshot bundle manifest is inconsistent");
+  }
+  for (const [path, bytes] of bundle) {
+    if (path === "SHA256SUMS") continue;
+    if (checksumEntries.get(path) !== sha256(bytes)) throw new Error("snapshot checksum verification failed");
+  }
+  for (const document of manifest.documents) {
+    if (typeof document.id !== "string" || typeof document.path !== "string" ||
+      typeof document.source_url !== "string" || typeof document.content_sha256 !== "string") {
+      throw new Error("snapshot document manifest is invalid");
+    }
+    const bytes = bundle.get(document.path);
+    const receiptDocument = receiptDocuments[document.id];
+    const expectedId = sha256(encoder.encode(document.source_url));
+    if (!bytes || sha256(bytes) !== document.content_sha256 ||
+      receiptFiles[document.path]?.sha256 !== document.content_sha256 ||
+      document.id !== expectedId || document.path !== `documents/${document.id}.md` ||
+      receiptDocument?.path !== document.path || receiptDocument.sha256 !== document.content_sha256) {
+      throw new Error("snapshot document bytes do not match manifest");
+    }
+  }
+  if (Object.keys(receiptDocuments).length !== manifest.documents.length) {
+    throw new Error("snapshot receipt document index is inconsistent");
   }
 }
 
@@ -268,17 +395,6 @@ async function buildSnapshotFiles(
 
 function compareGitHubPaths(left: string, right: string): number {
   return left.localeCompare(right, "en");
-}
-
-function identifyLicense(content: string): string {
-  const spdx = /SPDX-License-Identifier\s*:\s*([A-Za-z0-9.+-]+)/i.exec(content)?.[1];
-  if (spdx) return spdx;
-  if (/^MIT License\b/im.test(content)) return "MIT";
-  if (/^Apache License\s*\n\s*Version 2\.0/im.test(content)) return "Apache-2.0";
-  if (/Redistribution and use in source and binary forms, with or without modification/i.test(content)) {
-    return "BSD";
-  }
-  return "unknown";
 }
 
 function contentTypeFor(path: string): string {

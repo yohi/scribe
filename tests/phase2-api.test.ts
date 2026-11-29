@@ -35,6 +35,7 @@ function makeHarness(options: { coverage?: "complete" | "partial"; failProvider?
   const calls: string[] = [];
   const sources = new Map([[source.sourceId, { ...source }]]);
   const jobs = new Map<string, Phase2Job>();
+  let jobBudgetUsed = 0;
   const snapshot: Phase2Snapshot = {
     snapshotId: "snapshot-1",
     sourceId: source.sourceId,
@@ -71,13 +72,43 @@ function makeHarness(options: { coverage?: "complete" | "partial"; failProvider?
     },
   } as unknown as SourceRepository;
   const jobRepo = {
-    async createJob(input: Omit<Phase2Job, "status" | "errorCode" | "createdAt" | "updatedAt">) {
-      calls.push("create-job");
-      const row = { ...input, status: "queued" as const, errorCode: null, createdAt: source.createdAt, updatedAt: source.updatedAt };
-      jobs.set(row.jobId, row);
-      return row;
-    },
     async getJob(id: string) { return jobs.get(id) ?? null; },
+    async claimJob(input: {
+      jobId: string;
+      sourceId: string;
+      idempotencyKey: string;
+      configRevision: number;
+      compatibilityFingerprint: string;
+    }) {
+      const existing = [...jobs.values()].find((job) =>
+        job.sourceId === input.sourceId && job.idempotencyKey === input.idempotencyKey
+      );
+      if (existing) {
+        return existing.configRevision === input.configRevision &&
+          existing.compatibilityFingerprint === input.compatibilityFingerprint
+          ? { outcome: "existing" as const, job: existing }
+          : { outcome: "conflict" as const };
+      }
+      const current = sources.get(input.sourceId);
+      if (!current || current.permissionStatus !== "granted" || current.rightsStatus !== "confirmed" ||
+        current.configRevision !== input.configRevision ||
+        current.compatibilityFingerprint !== input.compatibilityFingerprint) {
+        return { outcome: "unauthorized" as const };
+      }
+      if (jobBudgetUsed >= 2) return { outcome: "budget_exhausted" as const };
+      jobBudgetUsed += 1;
+      calls.push("budget:global:jobs");
+      const row = {
+        ...input,
+        status: "queued" as const,
+        errorCode: null,
+        createdAt: source.createdAt,
+        updatedAt: source.updatedAt,
+      };
+      jobs.set(row.jobId, row);
+      calls.push("create-job");
+      return { outcome: "created" as const, job: row };
+    },
     async updateJob(id: string, status: Phase2Job["status"], errorCode: string | null = null) {
       calls.push(`job:${status}`);
       const row = { ...jobs.get(id)!, status, errorCode };
@@ -216,6 +247,44 @@ test("manual sync claims one job and reserves before GitHub", async () => {
   assert.equal(response.status, 202);
   assert.ok(calls.indexOf("budget:global:jobs") < calls.indexOf("provider"));
   assert.ok(calls.indexOf("budget:global:github_https") < calls.indexOf("provider"));
+});
+
+test("parallel and sequential same-key sync retries reuse one job without new budget or acquisition", async () => {
+  const { handler, calls, sources } = makeHarness();
+  sources.set(source.sourceId, { ...source, permissionStatus: "granted", rightsStatus: "confirmed" });
+  const path = `/api/v1/sources/${source.sourceId}/sync`;
+  const [first, concurrent] = await Promise.all([
+    handler(request(path, { method: "POST", token, owner, idempotency: "same-key" })),
+    handler(request(path, { method: "POST", token, owner, idempotency: "same-key" })),
+  ]);
+  assert.equal(first.status, 202);
+  assert.equal(concurrent.status, 202);
+  const concurrentBodies = await Promise.all([
+    first.json() as Promise<Record<string, unknown>>,
+    concurrent.json() as Promise<Record<string, unknown>>,
+  ]);
+  assert.equal(concurrentBodies.filter((body) => body.replayed === true).length, 1);
+  const retry = await handler(request(path, { method: "POST", token, owner, idempotency: "same-key" }));
+  assert.equal(retry.status, 202);
+  assert.equal((await retry.json() as Record<string, unknown>).replayed, true);
+  assert.equal(calls.filter((call) => call === "budget:global:jobs").length, 1);
+  assert.equal(calls.filter((call) => call === "provider").length, 1);
+  sources.set(source.sourceId, {
+    ...source,
+    permissionStatus: "granted",
+    rightsStatus: "confirmed",
+    configRevision: 2,
+    compatibilityFingerprint: "b".repeat(64),
+  });
+  const reusedForDifferentRequest = await handler(request(path, {
+    method: "POST",
+    token,
+    owner,
+    idempotency: "same-key",
+  }));
+  assert.equal(reusedForDifferentRequest.status, 409);
+  assert.equal(calls.filter((call) => call === "budget:global:jobs").length, 1);
+  assert.equal(calls.filter((call) => call === "provider").length, 1);
 });
 
 test("job reports safe failure reason", async () => {

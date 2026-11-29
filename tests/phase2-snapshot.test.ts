@@ -67,8 +67,14 @@ function makeResult(coverage: "complete" | "partial" = "complete"): GitHubDocume
   };
 }
 
-function makeHarness(options: { rightsStatus?: "unknown" | "confirmed" | "restricted"; failPut?: boolean } = {}) {
+function makeHarness(options: {
+  rightsStatus?: "unknown" | "confirmed" | "restricted";
+  failPut?: boolean;
+  finalizeFailure?: "before" | "after" | "unreadable";
+  failBudgetKey?: string;
+} = {}) {
   const calls: string[] = [];
+  const budgetRequests: Array<{ budgetKey: string; amount: number }> = [];
   const objects = new Map<string, Uint8Array>();
   const sourceRecord = { ...source, rightsStatus: options.rightsStatus ?? "confirmed" };
   const job: Phase2Job = {
@@ -83,11 +89,18 @@ function makeHarness(options: { rightsStatus?: "unknown" | "confirmed" | "restri
     updatedAt: source.updatedAt,
   };
   const snapshots: Phase2Snapshot[] = [];
+  let publicationAttempted = false;
   const sourceRepo = {
-    async getSource() { return sourceRecord; },
+    async getSource() {
+      if (publicationAttempted && options.finalizeFailure === "unreadable") throw new Error("database unavailable");
+      return sourceRecord;
+    },
   } as unknown as SourceRepository;
   const jobRepo = {
-    async getJob() { return job; },
+    async getJob() {
+      if (publicationAttempted && options.finalizeFailure === "unreadable") throw new Error("database unavailable");
+      return job;
+    },
     async updateJob(_jobId: string, status: Phase2Job["status"]) {
       (job as { status: Phase2Job["status"] }).status = status;
       return job;
@@ -100,16 +113,37 @@ function makeHarness(options: { rightsStatus?: "unknown" | "confirmed" | "restri
       snapshots.push(snapshot);
       return snapshot;
     },
-    async commitSnapshot(snapshotId: string, _receiptSha256: string) {
-      const snapshot = snapshots.find((item) => item.snapshotId === snapshotId)!;
+    async finalizeSnapshot(input: {
+      snapshotId: string;
+      receiptSha256: string;
+      sourceId: string;
+    }) {
+      publicationAttempted = true;
+      const snapshot = snapshots.find((item) => item.snapshotId === input.snapshotId)!;
+      if (snapshot.objectReceiptSha256 !== input.receiptSha256) throw new Error("receipt mismatch");
+      if (options.finalizeFailure === "before" || options.finalizeFailure === "unreadable") {
+        throw new Error("publication rejected");
+      }
       snapshot.status = "committed";
+      (job as { status: Phase2Job["status"] }).status = "complete";
+      (sourceRecord as { latestSnapshotId: string | null }).latestSnapshotId = input.snapshotId;
+      calls.push("finalize");
+      if (options.finalizeFailure === "after") {
+        throw new Error("database response lost");
+      }
       return snapshot;
     },
-    async promoteSnapshot() { calls.push("promote"); },
-    async getSnapshot(snapshotId: string) { return snapshots.find((item) => item.snapshotId === snapshotId) ?? null; },
+    async getSnapshot(snapshotId: string) {
+      if (publicationAttempted && options.finalizeFailure === "unreadable") throw new Error("database unavailable");
+      return snapshots.find((item) => item.snapshotId === snapshotId) ?? null;
+    },
   } as unknown as SnapshotRepository;
   const budgetRepo = {
-    async reserveBudget() { calls.push("reserve-budget"); },
+    async reserveBudget(input: { budgetKey: string; amount: number }) {
+      budgetRequests.push(input);
+      calls.push("reserve-budget");
+      if (input.budgetKey === options.failBudgetKey) throw new Error("budget exhausted");
+    },
     async commitBudgetReservation() {},
   } as unknown as BudgetRepository;
   const receipts = new Map<string, { sha256: string; committed: boolean }>();
@@ -143,7 +177,7 @@ function makeHarness(options: { rightsStatus?: "unknown" | "confirmed" | "restri
     storage,
     now: () => new Date("2026-11-29T00:00:00.000Z"),
   });
-  return { service, calls, objects, receipts, snapshots, storage, job };
+  return { service, calls, objects, receipts, snapshots, storage, job, sourceRecord, budgetRequests };
 }
 
 test("partial result never promotes latest", async () => {
@@ -180,6 +214,18 @@ test("uncertain object PUT never retries or publishes", async () => {
   assert.equal(calls.filter((call) => call.startsWith("put:")).length, 1);
 });
 
+test("snapshot reserves both PUTs and read-back GETs before its first object write", async () => {
+  const { service, calls, budgetRequests } = makeHarness({ failBudgetKey: "global:object_gets" });
+
+  await assert.rejects(service.commit("job-1", source, makeResult()), /budget exhausted/i);
+
+  assert.deepEqual(budgetRequests.map(({ budgetKey, amount }) => ({ budgetKey, amount })), [
+    { budgetKey: "global:object_puts", amount: 2 },
+    { budgetKey: "global:object_gets", amount: 2 },
+  ]);
+  assert.equal(calls.some((call) => call.startsWith("put:")), false);
+});
+
 test("receipt hash is checked on every read", async () => {
   const { storage, objects, receipts } = makeHarness();
   const bytes = new TextEncoder().encode("artifact");
@@ -202,6 +248,59 @@ test("zip manifest and document digests match exact bytes", async () => {
   assert.ok(bytes);
   assert.equal(document.content_sha256, sha256(bytes!));
   assert.equal(manifest.snapshot_id, snapshot.snapshotId);
+});
+
+test("snapshot persists only a bundle and receipt and serves verified embedded artifacts", async () => {
+  const { service, objects, calls } = makeHarness();
+  const result = makeResult();
+  const snapshot = await service.commit("job-1", source, result);
+  const prefix = `phase2/snapshots/${snapshot.snapshotId}/`;
+
+  assert.ok(calls.includes("finalize"));
+  assert.equal(calls.includes("promote"), false);
+  assert.equal(calls.includes("job:complete"), false);
+  assert.deepEqual([...objects.keys()].sort(), [`${prefix}bundle.zip`, `${prefix}receipt.json`].sort());
+  const manifest = await service.readArtifact(snapshot.snapshotId, "manifest");
+  const combined = await service.readArtifact(snapshot.snapshotId, "combined");
+  const document = await service.readArtifact(snapshot.snapshotId, "document",
+    sha256(new TextEncoder().encode(result.documents[0]!.sourceUrl)));
+  assert.equal(sha256(manifest.bytes), snapshot.manifestSha256);
+  assert.deepEqual(document.bytes, new TextEncoder().encode(result.documents[0]!.markdown));
+  assert.equal(new TextDecoder().decode(combined.bytes).includes("# Example"), true);
+  assert.deepEqual(
+    (await service.readArtifact(snapshot.snapshotId, "zip")).bytes,
+    objects.get(`${prefix}bundle.zip`),
+  );
+});
+
+test("tampered persisted snapshot bundle is never served", async () => {
+  const { service, objects } = makeHarness();
+  const snapshot = await service.commit("job-1", source, makeResult());
+  objects.set(
+    `phase2/snapshots/${snapshot.snapshotId}/bundle.zip`,
+    new TextEncoder().encode("tampered archive"),
+  );
+
+  await assert.rejects(service.readArtifact(snapshot.snapshotId, "manifest"), /integrity|corrupt/i);
+});
+
+test("ambiguous atomic publication is reconciled from durable state", async () => {
+  const { service, job, sourceRecord } = makeHarness({ finalizeFailure: "after" });
+
+  const snapshot = await service.commit("job-1", source, makeResult());
+
+  assert.equal(snapshot.status, "committed");
+  assert.equal(job.status, "complete");
+  assert.equal(sourceRecord.latestSnapshotId, snapshot.snapshotId);
+});
+
+test("unreadable publication result is reported unknown without replacing old latest", async () => {
+  const { service, job, sourceRecord } = makeHarness({ finalizeFailure: "unreadable" });
+
+  await assert.rejects(service.commit("job-1", source, makeResult()), /publication state is unknown/i);
+
+  assert.equal(job.status, "running");
+  assert.equal(sourceRecord.latestSnapshotId, "previous");
 });
 
 function sha256(bytes: Uint8Array): string {

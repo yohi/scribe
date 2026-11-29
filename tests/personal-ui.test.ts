@@ -51,6 +51,9 @@ test("registration shows permission as pending", async () => {
   assert.match(script, /Grant permission/);
   assert.match(script, /Revoke permission/);
   assert.match(script, /window\.confirm/);
+  assert.match(script, /expectedConfigRevision: source\.configRevision/);
+  assert.match(script, /expectedCompatibilityFingerprint: source\.compatibilityFingerprint/);
+  assert.match(script, /expectedConfigRevision: current\.configRevision/);
   assert.match(html, /Granting permission confirms/);
 });
 

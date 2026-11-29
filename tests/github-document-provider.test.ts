@@ -263,6 +263,8 @@ function makeParameterizedProvider(source: {
   ref?: string;
   paths?: string[];
   maxDocuments?: number;
+  license?: string;
+  documentContent?: Map<string, string>;
 } = {}) {
   const requests: string[] = [];
   const reservations: string[] = [];
@@ -277,8 +279,9 @@ function makeParameterizedProvider(source: {
       const body = url.hostname === "api.github.com"
         ? JSON.stringify({ sha: resolvedCommit })
         : url.pathname.endsWith("/LICENSE")
-          ? "MIT License\nCopyright 2026 Example\n"
-          : `# ${url.pathname}\n\n<Widget>inert</Widget>\n`;
+          ? source.license ?? "MIT License\nCopyright 2026 Example\n"
+          : source.documentContent?.get(decodeURIComponent(url.pathname.split(`/${resolvedCommit}/`)[1] ?? "")) ??
+            `# ${url.pathname}\n\n<Widget>inert</Widget>\n`;
       return {
         status: 200,
         headers: {
@@ -360,6 +363,60 @@ test("provider requires an identified license before documents", async () => {
   assert.match(result.license.sha256, /^[a-f0-9]{64}$/);
   assert.match(result.license.gitBlobSha1, /^[a-f0-9]{40}$/);
   assert.ok(result.license.content.includes("MIT License"));
+});
+
+test("parameterized provider rejects unknown license before requesting documents", async () => {
+  const { provider, requests } = makeParameterizedProvider({ license: "Custom terms, all rights reserved." });
+
+  await assert.rejects(provider.acquire(), /license|rights/i);
+
+  assert.equal(requests.length, 2, "only commit resolution and LICENSE may be requested");
+});
+
+test("parameterized provider stops on document-level conflicting license or third-party notice", async () => {
+  const { provider, requests } = makeParameterizedProvider({
+    paths: ["docs/first.md", "docs/second.md"],
+    maxDocuments: 2,
+    documentContent: new Map([
+      ["docs/first.md", "# First\nSPDX-License-Identifier: Apache-2.0\n"],
+      ["docs/second.md", "# Must not be requested\n"],
+    ]),
+  });
+
+  await assert.rejects(provider.acquire(), /conflicting|third-party/i);
+
+  assert.equal(requests.length, 3, "provider must stop after the first conflicting document");
+  assert.ok(requests.at(-1)?.endsWith("/docs/first.md"));
+});
+
+test("parameterized provider rejects explicit third-party content notice before later documents", async () => {
+  const { provider, requests } = makeParameterizedProvider({
+    paths: ["docs/first.md", "docs/second.md"],
+    maxDocuments: 2,
+    documentContent: new Map([
+      ["docs/first.md", "# First\n\nThis page contains third-party material.\n"],
+      ["docs/second.md", "# Must not be requested\n"],
+    ]),
+  });
+
+  await assert.rejects(provider.acquire(), /third-party rights notice/i);
+
+  assert.equal(requests.length, 3);
+  assert.ok(requests.at(-1)?.endsWith("/docs/first.md"));
+});
+
+test("parameterized provider checks third-party copyright notices throughout each document", async () => {
+  const content = `# First\n${"Ordinary documentation line.\n".repeat(35)}Copyright 2020 Another Corporation.\n`;
+  const { provider, requests } = makeParameterizedProvider({
+    paths: ["docs/first.md", "docs/second.md"],
+    maxDocuments: 2,
+    documentContent: new Map([["docs/first.md", content]]),
+  });
+
+  await assert.rejects(provider.acquire(), /third-party rights notice/i);
+
+  assert.equal(requests.length, 3);
+  assert.ok(requests.at(-1)?.endsWith("/docs/first.md"));
 });
 
 test("parameterized provider treats MDX as inert text", async () => {

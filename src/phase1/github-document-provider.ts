@@ -235,7 +235,10 @@ async function acquireParameterizedGitHubSource(
     startedAt,
   );
   const licenseContent = decodeUtf8(licenseBytes);
-  if (!licenseContent.trim()) throw new Error("GitHub LICENSE is empty or unidentified");
+  const licenseIdentity = identifyGitHubLicense(licenseContent);
+  if (licenseIdentity === "unknown") {
+    throw new Error("GitHub LICENSE is unidentified, unsupported, or internally conflicting");
+  }
   const license: GitHubLicenseFile = {
     path: licensePath,
     sourceUrl: licenseUrl,
@@ -266,6 +269,13 @@ async function acquireParameterizedGitHubSource(
     }
     const original = decodeUtf8(bytes);
     if (!original.trim()) throw new Error(`GitHub document ${path} is empty`);
+    assertNoConflictingParameterizedRightsNotice(
+      path,
+      original,
+      licenseIdentity,
+      source.owner,
+      source.repository,
+    );
     const markdown = original.replace(/\r\n?/g, "\n");
     if (hasMdxOnlySyntax(original)) {
       warnings.push(`${path}: MDX syntax retained verbatim as inert text; it was not evaluated.`);
@@ -515,6 +525,67 @@ function assertNoConflictingRightsNotice(path: string, source: string): void {
     copyrightLines.some((line) => !/opencode/i.test(line))) {
     throw new Error(`${path}: explicit conflicting or third-party rights notice; acquisition stopped`);
   }
+}
+
+export function identifyGitHubLicense(content: string): string {
+  if (typeof content !== "string" || !content.trim()) return "unknown";
+  if (/all rights reserved|third[- ]party (?:content|material|license)/i.test(content)) return "unknown";
+  const spdx = /SPDX-License-Identifier\s*:\s*([A-Za-z0-9.+-]+)/i.exec(content)?.[1];
+  const header = /^MIT License\b/im.test(content)
+    ? "MIT"
+    : /^Apache License\s*\n\s*Version 2\.0/im.test(content)
+      ? "Apache-2.0"
+      : /Redistribution and use in source and binary forms, with or without modification/i.test(content)
+        ? "BSD"
+        : undefined;
+  if (spdx) {
+    const identified = normalizeLicenseIdentifier(spdx);
+    if (!identified || (header && header !== identified && !(header === "BSD" && identified.startsWith("BSD-")))) {
+      return "unknown";
+    }
+    return identified;
+  }
+  return header ?? "unknown";
+}
+
+function normalizeLicenseIdentifier(value: string): string | undefined {
+  const known: Record<string, string> = {
+    "mit": "MIT",
+    "apache-2.0": "Apache-2.0",
+    "bsd": "BSD",
+    "bsd-2-clause": "BSD-2-Clause",
+    "bsd-3-clause": "BSD-3-Clause",
+  };
+  return known[value.toLowerCase()];
+}
+
+function assertNoConflictingParameterizedRightsNotice(
+  path: string,
+  content: string,
+  repositoryLicense: string,
+  owner: string,
+  repository: string,
+): void {
+  const frontmatter = extractFrontmatter(content);
+  const declaredLicense = /^(?:license|spdx-license-identifier)\s*:\s*["']?([^"'\r\n]+)/im
+    .exec(frontmatter)?.[1]?.trim();
+  const spdxNotice = /SPDX-License-Identifier\s*:\s*([A-Za-z0-9.+-]+)/i.exec(content)?.[1];
+  const recognizedNotices = [declaredLicense, spdxNotice].filter((notice): notice is string => Boolean(notice));
+  const conflictingLicense = recognizedNotices.some((notice) =>
+    normalizeLicenseIdentifier(notice) !== repositoryLicense
+  );
+  const copyrightLines = content.split(/\r?\n/)
+    .filter((line) => /\bcopyright\b|©/i.test(line));
+  const projectIdentity = new RegExp(`\\b(?:${escapeRegExp(owner)}|${escapeRegExp(repository)})\\b`, "i");
+  const thirdPartyCopyright = copyrightLines.some((line) => !projectIdentity.test(line));
+  if (conflictingLicense || thirdPartyCopyright ||
+    /all rights reserved|third[- ]party (?:content|material|license)/i.test(content)) {
+    throw new Error(`${path}: explicit conflicting or third-party rights notice; acquisition stopped`);
+  }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function extractFrontmatter(source: string): string {

@@ -5,6 +5,7 @@ import type {
   BudgetRepository,
   BudgetReservation,
   CoverageStatus,
+  FinalizePhase2Snapshot,
   JobRepository,
   NewPhase2Job,
   NewPhase2Snapshot,
@@ -12,6 +13,7 @@ import type {
   ObjectReceipt,
   ObjectReceiptRepository,
   Phase2Job,
+  Phase2JobClaim,
   Phase2JobStatus,
   Phase2Snapshot,
   PermissionStatus,
@@ -74,6 +76,7 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
 
   async updateSource(sourceId: string, update: UpdatePhase2Source): Promise<SourceRecord> {
     validateId(sourceId, "source ID");
+    validateExpectedSourceVersion(update.expectedConfigRevision, update.expectedCompatibilityFingerprint);
     validateSource({ ...update, sourceId });
     const fingerprint = fingerprintSource({ ...update, sourceId });
     const result = await this.db.query(
@@ -82,8 +85,12 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
            paths = $6::jsonb, max_documents = $7, compatibility_fingerprint = $8,
            config_revision = config_revision + CASE
              WHEN compatibility_fingerprint = $8 THEN 0 ELSE 1 END,
+           permission_status = CASE
+             WHEN compatibility_fingerprint = $8 THEN permission_status ELSE 'pending' END,
+           rights_status = CASE
+             WHEN compatibility_fingerprint = $8 THEN rights_status ELSE 'unknown' END,
            updated_at = now()
-       WHERE source_id = $1
+       WHERE source_id = $1 AND config_revision = $9 AND compatibility_fingerprint = $10
        RETURNING *`,
       [
         sourceId,
@@ -94,9 +101,11 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
         JSON.stringify(update.paths),
         update.maxDocuments,
         fingerprint,
+        update.expectedConfigRevision,
+        update.expectedCompatibilityFingerprint,
       ],
     );
-    return mapSource(requiredRow(result.rows[0], "source is unavailable"));
+    return mapSource(requiredRow(result.rows[0], "source version conflict or source is unavailable"));
   }
 
   async setSourcePermission(
@@ -104,8 +113,11 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
     permissionStatus: PermissionStatus,
     rightsStatus: RightsStatus,
     changedBy: string,
+    expectedConfigRevision: number,
+    expectedCompatibilityFingerprint: string,
   ): Promise<SourceRecord> {
     validateId(sourceId, "source ID");
+    validateExpectedSourceVersion(expectedConfigRevision, expectedCompatibilityFingerprint);
     if (!["pending", "granted", "revoked"].includes(permissionStatus) ||
       !["unknown", "confirmed", "restricted"].includes(rightsStatus) ||
       typeof changedBy !== "string" || !changedBy.trim() || changedBy.length > 256) {
@@ -113,34 +125,95 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
     }
     const result = await this.db.query(
       `UPDATE scribe_phase2_sources
-       SET permission_status = $2, rights_status = $3, updated_at = now(),
-           permission_changed_by = $4
-       WHERE source_id = $1
-       RETURNING *`,
-      [sourceId, permissionStatus, rightsStatus, changedBy],
+        SET permission_status = $2, rights_status = $3, updated_at = now(),
+            permission_changed_by = $4
+        WHERE source_id = $1 AND config_revision = $5 AND compatibility_fingerprint = $6
+        RETURNING *`,
+      [sourceId, permissionStatus, rightsStatus, changedBy, expectedConfigRevision, expectedCompatibilityFingerprint],
     );
-    return mapSource(requiredRow(result.rows[0], "source is unavailable"));
+    return mapSource(requiredRow(result.rows[0], "source version conflict or source is unavailable"));
   }
 
-  async createJob(input: NewPhase2Job): Promise<Phase2Job> {
+  async claimJob(input: NewPhase2Job): Promise<Phase2JobClaim> {
     validateId(input.jobId, "job ID");
     validateId(input.sourceId, "source ID");
     validateId(input.idempotencyKey, "idempotency key");
-    if (!Number.isSafeInteger(input.configRevision) || input.configRevision < 1 ||
-      !isSha256(input.compatibilityFingerprint)) {
-      throw new Error("job configuration is invalid");
-    }
+    validateExpectedSourceVersion(input.configRevision, input.compatibilityFingerprint);
+    const reservationId = `jobkey:${createHash("sha256")
+      .update(`${input.sourceId}\0${input.idempotencyKey}`).digest("hex")}`;
     const result = await this.db.query(
-      `INSERT INTO scribe_phase2_jobs
-        (job_id, source_id, idempotency_key, status, config_revision, compatibility_fingerprint)
-       SELECT $1, source_id, $3, 'queued', $4, $5
-       FROM scribe_phase2_sources
-       WHERE source_id = $2 AND permission_status = 'granted'
-       ON CONFLICT DO NOTHING
-       RETURNING *`,
-      [input.jobId, input.sourceId, input.idempotencyKey, input.configRevision, input.compatibilityFingerprint],
+      `WITH authorized_source AS MATERIALIZED (
+         SELECT source_id
+         FROM scribe_phase2_sources
+         WHERE source_id = $2 AND permission_status = 'granted' AND rights_status = 'confirmed'
+           AND config_revision = $4 AND compatibility_fingerprint = $5
+         FOR SHARE
+       ),
+       locked_budget AS MATERIALIZED (
+         SELECT budget_key, limit_count, reserved_count, committed_count
+         FROM scribe_phase2_budgets
+         WHERE budget_key = 'global:jobs' AND limit_count = 2
+         FOR UPDATE
+       ),
+       reserved AS (
+         INSERT INTO scribe_phase2_budget_reservations
+           (reservation_id, budget_key, amount, state)
+         SELECT $6, budget.budget_key, 1, 'reserved'
+         FROM locked_budget AS budget
+         JOIN authorized_source ON true
+         WHERE budget.reserved_count + budget.committed_count + 1 <= budget.limit_count
+         ON CONFLICT (reservation_id) DO NOTHING
+         RETURNING budget_key, amount
+       ),
+       budget_updated AS (
+         UPDATE scribe_phase2_budgets AS budget
+         SET reserved_count = budget.reserved_count + reserved.amount, updated_at = now()
+         FROM reserved
+         WHERE budget.budget_key = reserved.budget_key
+         RETURNING budget.budget_key
+       ),
+       claimed AS (
+         INSERT INTO scribe_phase2_jobs
+           (job_id, source_id, idempotency_key, status, config_revision, compatibility_fingerprint)
+         SELECT $1, source.source_id, $3, 'queued', $4, $5
+         FROM scribe_phase2_sources AS source
+         JOIN budget_updated ON true
+         WHERE source.source_id = $2
+           AND source.permission_status = 'granted' AND source.rights_status = 'confirmed'
+           AND source.config_revision = $4 AND source.compatibility_fingerprint = $5
+         ON CONFLICT (source_id, idempotency_key) DO NOTHING
+         RETURNING *, true AS created
+       )
+       SELECT * FROM claimed`,
+      [
+        input.jobId,
+        input.sourceId,
+        input.idempotencyKey,
+        input.configRevision,
+        input.compatibilityFingerprint,
+        reservationId,
+      ],
     );
-    return mapJob(requiredRow(result.rows[0], "source is unauthorized or another job is active"));
+    if (result.rows[0]) return { outcome: "created", job: mapJob(result.rows[0]) };
+
+    const existingResult = await this.db.query(
+      `SELECT * FROM scribe_phase2_jobs WHERE source_id = $1 AND idempotency_key = $2`,
+      [input.sourceId, input.idempotencyKey],
+    );
+    if (existingResult.rows[0]) {
+      const job = mapJob(existingResult.rows[0]);
+      return job.configRevision === input.configRevision &&
+        job.compatibilityFingerprint === input.compatibilityFingerprint
+        ? { outcome: "existing", job }
+        : { outcome: "conflict" };
+    }
+    const source = await this.getSource(input.sourceId);
+    if (!source || source.permissionStatus !== "granted" || source.rightsStatus !== "confirmed" ||
+      source.configRevision !== input.configRevision ||
+      source.compatibilityFingerprint !== input.compatibilityFingerprint) {
+      return { outcome: "unauthorized" };
+    }
+    return { outcome: "budget_exhausted" };
   }
 
   async getJob(jobId: string): Promise<Phase2Job | null> {
@@ -208,17 +281,75 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
     return mapSnapshot(requiredRow(result.rows[0], "snapshot could not be staged"));
   }
 
-  async commitSnapshot(snapshotId: string, receiptSha256: string): Promise<Phase2Snapshot> {
-    validateId(snapshotId, "snapshot ID");
-    if (!isSha256(receiptSha256)) throw new Error("snapshot receipt is invalid");
+  async finalizeSnapshot(input: FinalizePhase2Snapshot): Promise<Phase2Snapshot> {
+    validateId(input.sourceId, "source ID");
+    validateId(input.jobId, "job ID");
+    validateId(input.snapshotId, "snapshot ID");
+    validateExpectedSourceVersion(input.configRevision, input.compatibilityFingerprint);
+    if (!isSha256(input.receiptSha256) ||
+      (input.expectedParentSnapshotId !== null &&
+        !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.expectedParentSnapshotId))) {
+      throw new Error("snapshot finalization metadata is invalid");
+    }
     const result = await this.db.query(
-      `UPDATE scribe_phase2_snapshots
-       SET status = 'committed', committed_at = now()
-       WHERE snapshot_id = $1 AND status = 'staged' AND receipt_sha256 = $2
-       RETURNING *`,
-      [snapshotId, receiptSha256],
+      `WITH eligible AS MATERIALIZED (
+         SELECT source.source_id, source.latest_snapshot_id, job.job_id, snapshot.snapshot_id
+         FROM scribe_phase2_sources AS source
+         JOIN scribe_phase2_jobs AS job ON job.source_id = source.source_id
+         JOIN scribe_phase2_snapshots AS snapshot ON snapshot.job_id = job.job_id
+         WHERE source.source_id = $1
+           AND job.job_id = $2 AND job.status = 'running'
+           AND job.config_revision = $5 AND job.compatibility_fingerprint = $6
+           AND snapshot.snapshot_id = $3 AND snapshot.status = 'staged'
+           AND snapshot.receipt_sha256 = $7 AND snapshot.coverage_status = 'complete'
+           AND snapshot.compatibility_fingerprint = $6
+           AND snapshot.parent_snapshot_id IS NOT DISTINCT FROM $4
+           AND source.latest_snapshot_id IS NOT DISTINCT FROM $4
+           AND source.config_revision = $5 AND source.compatibility_fingerprint = $6
+           AND source.permission_status = 'granted' AND source.rights_status = 'confirmed'
+         FOR UPDATE OF source, job, snapshot
+       ),
+       committed AS (
+         UPDATE scribe_phase2_snapshots AS snapshot
+         SET status = 'committed', committed_at = now()
+         FROM eligible
+         WHERE snapshot.snapshot_id = eligible.snapshot_id
+           AND snapshot.status = 'staged' AND snapshot.receipt_sha256 = $7
+         RETURNING snapshot.*
+       ),
+       promoted AS (
+         UPDATE scribe_phase2_sources AS source
+         SET latest_snapshot_id = committed.snapshot_id, updated_at = now()
+         FROM committed
+         JOIN eligible ON eligible.snapshot_id = committed.snapshot_id
+         WHERE source.source_id = $1
+           AND source.latest_snapshot_id IS NOT DISTINCT FROM $4
+           AND source.config_revision = $5
+           AND source.compatibility_fingerprint = $6
+           AND source.permission_status = 'granted' AND source.rights_status = 'confirmed'
+         RETURNING source.source_id, committed.snapshot_id, eligible.job_id
+       ),
+       completed AS (
+         UPDATE scribe_phase2_jobs AS job
+         SET status = 'complete', error_code = NULL, updated_at = now()
+         FROM promoted
+         WHERE job.job_id = promoted.job_id AND job.status = 'running'
+         RETURNING job.job_id
+       )
+       SELECT committed.*
+       FROM completed
+       JOIN committed ON committed.job_id = completed.job_id`,
+      [
+        input.sourceId,
+        input.jobId,
+        input.snapshotId,
+        input.expectedParentSnapshotId,
+        input.configRevision,
+        input.compatibilityFingerprint,
+        input.receiptSha256,
+      ],
     );
-    return mapSnapshot(requiredRow(result.rows[0], "snapshot receipt did not match"));
+    return mapSnapshot(requiredRow(result.rows[0], "snapshot finalization conflict"));
   }
 
   async getSnapshot(snapshotId: string): Promise<Phase2Snapshot | null> {
@@ -228,30 +359,6 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
       [snapshotId],
     );
     return result.rows[0] ? mapSnapshot(result.rows[0]) : null;
-  }
-
-  async promoteSnapshot(sourceId: string, snapshotId: string): Promise<void> {
-    validateId(sourceId, "source ID");
-    validateId(snapshotId, "snapshot ID");
-    const result = await this.db.query(
-      `UPDATE scribe_phase2_sources AS source
-       SET latest_snapshot_id = snapshot.snapshot_id, updated_at = now()
-       FROM scribe_phase2_snapshots AS snapshot
-       JOIN scribe_phase2_jobs AS job ON job.job_id = snapshot.job_id
-       WHERE source.source_id = $1
-         AND snapshot.snapshot_id = $2
-         AND snapshot.source_id = source.source_id
-         AND snapshot.status = 'committed'
-         AND snapshot.coverage_status = 'complete'
-         AND snapshot.receipt_sha256 IS NOT NULL
-         AND snapshot.compatibility_fingerprint = source.compatibility_fingerprint
-         AND source.permission_status = 'granted'
-         AND source.rights_status = 'confirmed'
-         AND job.status = 'complete'
-       RETURNING source.latest_snapshot_id`,
-      [sourceId, snapshotId],
-    );
-    if (result.rows.length !== 1) throw new Error("snapshot is not eligible for latest promotion");
   }
 
   async listSnapshots(sourceId: string): Promise<Phase2Snapshot[]> {
@@ -270,8 +377,22 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
       !Number.isSafeInteger(input.limit) || input.limit < input.amount) {
       throw new Error("budget reservation is invalid");
     }
+    if (input.authorization) {
+      validateId(input.authorization.sourceId, "source ID");
+      validateExpectedSourceVersion(
+        input.authorization.configRevision,
+        input.authorization.compatibilityFingerprint,
+      );
+    }
     const result = await this.db.query(
-      `WITH locked AS MATERIALIZED (
+      `WITH authorized_source AS MATERIALIZED (
+         SELECT source_id
+         FROM scribe_phase2_sources
+         WHERE source_id = $5 AND permission_status = 'granted' AND rights_status = 'confirmed'
+           AND config_revision = $6 AND compatibility_fingerprint = $7
+         FOR SHARE
+       ),
+       locked AS MATERIALIZED (
          SELECT budget_key FROM scribe_phase2_budgets
          WHERE budget_key = $1 AND limit_count = $4
          FOR UPDATE
@@ -279,11 +400,12 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
        inserted AS (
          INSERT INTO scribe_phase2_budget_reservations
            (reservation_id, budget_key, amount, state)
-         SELECT $2, locked.budget_key, $3, 'reserved'
-         FROM locked
-         JOIN scribe_phase2_budgets AS budget USING (budget_key)
-         WHERE budget.reserved_count + budget.committed_count + $3 <= budget.limit_count
-         ON CONFLICT (reservation_id) DO NOTHING
+          SELECT $2, locked.budget_key, $3, 'reserved'
+          FROM locked
+          JOIN scribe_phase2_budgets AS budget USING (budget_key)
+          WHERE budget.reserved_count + budget.committed_count + $3 <= budget.limit_count
+            AND ($5::text IS NULL OR EXISTS (SELECT 1 FROM authorized_source))
+          ON CONFLICT (reservation_id) DO NOTHING
          RETURNING budget_key, amount
        ),
        updated AS (
@@ -294,7 +416,15 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
          RETURNING budget.reserved_count
        )
        SELECT reserved_count AS used_count FROM updated`,
-      [input.budgetKey, input.reservationId, input.amount, input.limit],
+      [
+        input.budgetKey,
+        input.reservationId,
+        input.amount,
+        input.limit,
+        input.authorization?.sourceId ?? null,
+        input.authorization?.configRevision ?? null,
+        input.authorization?.compatibilityFingerprint ?? null,
+      ],
     );
     if (result.rows.length !== 1) throw new Error("persistent budget reservation was denied");
   }
@@ -378,6 +508,12 @@ function validateSource(input: NewPhase2Source | (UpdatePhase2Source & { sourceI
     !Number.isSafeInteger(input.maxDocuments) || input.maxDocuments < input.paths.length ||
     input.maxDocuments > 5) {
     throw new Error("source configuration is invalid");
+  }
+}
+
+function validateExpectedSourceVersion(revision: number, fingerprint: string): void {
+  if (!Number.isSafeInteger(revision) || revision < 1 || !isSha256(fingerprint)) {
+    throw new Error("expected source version is invalid");
   }
 }
 

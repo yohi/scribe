@@ -14,10 +14,48 @@ same-origin UI/API proxy, a service-authenticated Neon Function API, additive
 PostgreSQL repository/schema, bounded GitHub repository/ref/path acquisition,
 budget reservations, immutable object receipts, compatible complete-snapshot
 promotion, and owner-only document/combined/manifest/ZIP routes. `npm test`
-exercises the local contracts, including a full fake Worker → Neon handler →
-SQL/Object Storage/GitHub fixture flow (148 tests in the recorded run). `cf build`
-produces a Worker bundle with no client assets. These are local implementation
-checks only.
+exercises the local contracts, including a fake Worker → Neon handler →
+SQL/Object Storage/GitHub fixture flow (162 tests in the remediation run). `cf
+build` produces a Worker bundle with no client assets. These are local
+implementation checks only.
+
+### PR #10 review remediation (offline only; reviewed HEAD `64754c4d`)
+
+- **F-001:** acquisition fingerprint changes now reset permission to `pending`
+  and rights to `unknown` atomically; display-name-only changes preserve them.
+  Source edits and permission confirmations are bound to the expected revision
+  and fingerprint. Job claims and each HTTPS-budget reservation recheck the
+  durable permission/version.
+- **F-002:** each immutable snapshot stores only `bundle.zip` and `receipt.json`.
+  Both PUTs and their read-back GETs are reserved before the first write.
+  Individual document, combined Markdown, manifest, and ZIP responses are served
+  from the stored ZIP only after receipt, archive bounds/paths/CRC, entry
+  checksums, manifest and document identities validate. The five-document,
+  two-snapshot offline flow used 2 jobs, 14 GitHub HTTPS requests, 4 Object PUTs,
+  and 22 Object GETs; all remained within the existing 2/20/10/40 limits.
+- **F-003:** staging remains outside a database transaction while Object Storage
+  is written. A single guarded PostgreSQL statement then commits the snapshot,
+  marks its job complete, and advances latest together, checking source version,
+  permission, receipt, coverage and expected parent. An ambiguous result is
+  reconciled from durable rows; if those rows cannot be read, the result is
+  reported as unknown.
+- **F-004:** a single database statement claims a job and reserves the job
+  budget. The deterministic source/idempotency reservation prevents same-key
+  concurrent or sequential retries from charging budget again or starting
+  acquisition; reuse against a different revision/fingerprint conflicts.
+- **F-005:** the parameterized provider identifies only explicitly supported
+  license forms before fetching documents and stops on conflicting SPDX/
+  frontmatter declarations or explicit third-party/copyright notices. License
+  identification does not itself grant legal permission; Owner rights
+  confirmation remains a separate required state. The fixed Phase 1 MIT
+  verification path remains unchanged.
+
+Verification for this remediation used Node.js **26.10.0**: 162/162 tests,
+`npx cf build`, `npm audit --omit=dev` (0 vulnerabilities), and
+`git diff --check` passed. Node.js 24 was not available in the environment.
+The integration fixture uses in-memory SQL/Object Storage doubles: PostgreSQL
+transaction/locking behavior, real concurrent database execution, Neon Node.js
+24, live GitHub, and actual account budgets remain **NOT_VERIFIED**.
 
 Not performed: Cloudflare or Neon deployment, Access application/policy changes,
 database schema application, bucket/resource creation, secret issuance or

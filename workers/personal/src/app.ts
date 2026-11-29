@@ -387,8 +387,18 @@ export const APP_SCRIPT = String.raw`(() => {
       return;
     }
     const body = granted
-      ? { permissionStatus: "granted", rightsStatus: "confirmed" }
-      : { permissionStatus: "revoked", rightsStatus: "confirmed" };
+      ? {
+          permissionStatus: "granted",
+          rightsStatus: "confirmed",
+          expectedConfigRevision: source.configRevision,
+          expectedCompatibilityFingerprint: source.compatibilityFingerprint,
+        }
+      : {
+          permissionStatus: "revoked",
+          rightsStatus: "confirmed",
+          expectedConfigRevision: source.configRevision,
+          expectedCompatibilityFingerprint: source.compatibilityFingerprint,
+        };
     try {
       await api("/api/v1/sources/" + encodeURIComponent(source.sourceId) + "/permission", {
         method: "POST",
@@ -438,10 +448,16 @@ export const APP_SCRIPT = String.raw`(() => {
     const body = sourceInput();
     try {
       if (editingSourceId) {
+        const current = sources.find((source) => source.sourceId === editingSourceId);
+        if (!current) throw new Error("Source is unavailable. Reload before saving changes.");
         await api("/api/v1/sources/" + encodeURIComponent(editingSourceId), {
           method: "PATCH",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
+          body: JSON.stringify({
+            ...body,
+            expectedConfigRevision: current.configRevision,
+            expectedCompatibilityFingerprint: current.compatibilityFingerprint,
+          }),
         });
         setNotice("Source changes saved.", false);
       } else {

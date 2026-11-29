@@ -104,6 +104,8 @@ async function dispatch(
         input.permissionStatus,
         input.rightsStatus,
         request.headers.get("x-scribe-owner-id")!,
+        input.expectedConfigRevision,
+        input.expectedCompatibilityFingerprint,
       ));
     }
     if (request.method === "POST" && action === "sync") {
@@ -173,28 +175,28 @@ async function runManualSync(
     return jsonError("An idempotency key is required", 400);
   }
   const jobId = randomUUID();
-  const budgetReservationId = `job:${jobId}`;
+  let claim;
   try {
-    await dependencies.budgets.reserveBudget({
-      reservationId: budgetReservationId,
-      budgetKey: "global:jobs",
-      amount: 1,
-      limit: 2,
-    });
-  } catch {
-    return jsonError("budget_exhausted", 429);
-  }
-
-  let job;
-  try {
-    job = await dependencies.jobs.createJob({
+    claim = await dependencies.jobs.claimJob({
       jobId,
       sourceId,
       idempotencyKey,
       configRevision: source.configRevision,
       compatibilityFingerprint: source.compatibilityFingerprint,
     });
-    job = await dependencies.jobs.updateJob(jobId, "running");
+  } catch {
+    return jsonError("conflict", 409);
+  }
+  if (claim.outcome === "existing") {
+    return json({ jobId: claim.job.jobId, status: claim.job.status, replayed: true }, 202);
+  }
+  if (claim.outcome === "conflict" || claim.outcome === "unauthorized") {
+    return jsonError("conflict", 409);
+  }
+  if (claim.outcome === "budget_exhausted") return jsonError("budget_exhausted", 429);
+  const job = claim.job;
+  try {
+    await dependencies.jobs.updateJob(jobId, "running");
   } catch {
     return jsonError("conflict", 409);
   }
@@ -205,6 +207,11 @@ async function runManualSync(
         budgetKey: "global:github_https",
         amount: 1,
         limit: 20,
+        authorization: {
+          sourceId,
+          configRevision: source.configRevision,
+          compatibilityFingerprint: source.compatibilityFingerprint,
+        },
       });
     });
     const result = await provider.acquire();
@@ -238,6 +245,11 @@ interface SourceInput {
   maxDocuments: number;
 }
 
+interface SourceUpdateInput extends SourceInput {
+  expectedConfigRevision: number;
+  expectedCompatibilityFingerprint: string;
+}
+
 function parseSource(value: unknown): SourceInput {
   assertKeys(value, ["displayName", "owner", "repository", "ref", "paths", "maxDocuments"]);
   const input = value as SourceInput;
@@ -248,24 +260,52 @@ function parseSource(value: unknown): SourceInput {
   return input;
 }
 
-function parseSourceUpdate(value: unknown): SourceInput {
-  return parseSource(value);
+function parseSourceUpdate(value: unknown): SourceUpdateInput {
+  assertKeys(value, [
+    "displayName", "owner", "repository", "ref", "paths", "maxDocuments",
+    "expectedConfigRevision", "expectedCompatibilityFingerprint",
+  ]);
+  const input = value as SourceUpdateInput;
+  const source = parseSource({
+    displayName: input.displayName,
+    owner: input.owner,
+    repository: input.repository,
+    ref: input.ref,
+    paths: input.paths,
+    maxDocuments: input.maxDocuments,
+  });
+  if (!Number.isSafeInteger(input.expectedConfigRevision) || input.expectedConfigRevision < 1 ||
+    typeof input.expectedCompatibilityFingerprint !== "string" ||
+    !/^[a-f0-9]{64}$/.test(input.expectedCompatibilityFingerprint)) {
+    throw new Error("source_version_invalid");
+  }
+  return { ...source, expectedConfigRevision: input.expectedConfigRevision,
+    expectedCompatibilityFingerprint: input.expectedCompatibilityFingerprint };
 }
 
 function parsePermission(value: unknown): {
   permissionStatus: "granted" | "revoked" | "pending";
   rightsStatus: "unknown" | "confirmed" | "restricted";
+  expectedConfigRevision: number;
+  expectedCompatibilityFingerprint: string;
 } {
-  assertKeys(value, ["permissionStatus", "rightsStatus"]);
+  assertKeys(value, [
+    "permissionStatus", "rightsStatus", "expectedConfigRevision", "expectedCompatibilityFingerprint",
+  ]);
   const input = value as Record<string, unknown>;
   if (!["granted", "revoked", "pending"].includes(String(input.permissionStatus)) ||
     !["unknown", "confirmed", "restricted"].includes(String(input.rightsStatus)) ||
-    (input.permissionStatus === "granted" && input.rightsStatus !== "confirmed")) {
+    (input.permissionStatus === "granted" && input.rightsStatus !== "confirmed") ||
+    !Number.isSafeInteger(input.expectedConfigRevision) || Number(input.expectedConfigRevision) < 1 ||
+    typeof input.expectedCompatibilityFingerprint !== "string" ||
+    !/^[a-f0-9]{64}$/.test(input.expectedCompatibilityFingerprint)) {
     throw new Error("permission_invalid");
   }
   return input as {
     permissionStatus: "granted" | "revoked" | "pending";
     rightsStatus: "unknown" | "confirmed" | "restricted";
+    expectedConfigRevision: number;
+    expectedCompatibilityFingerprint: string;
   };
 }
 
