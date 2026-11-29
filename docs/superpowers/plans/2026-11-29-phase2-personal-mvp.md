@@ -148,4 +148,4 @@
 - [x] **Step 3: Implement** the fixture harness and update docs to distinguish implemented offline guarantees, initial authorized GitHub scope, absent deployment/schema application, required Owner live checkpoint and current limits.
 - [x] **Step 4: Run** `npm test`, `npm audit --omit=dev`, and `git diff --check`; all 148 tests pass, no dependency advisories, and no whitespace errors. Record that Phase 1 operational delta is `e87d42a` vs `173d752`.
 - [x] **Step 5: Inspect** the complete diff and verify no live cloud calls, secrets, Phase 1 evidence edits/deletions, unrelated changes, or automatic scheduler.
-- [ ] **Step 6: Create** a Draft PR against `master` referencing Issue #9, with implementation, test evidence, unverified live checklist, exact proposed budget bounds, and stop/rollback actions. Do not merge.
+- [x] **Step 6: Create** a Draft PR against `master` referencing Issue #9, with implementation, test evidence, unverified live checklist, exact proposed budget bounds, and stop/rollback actions. Do not merge; Draft PR #10 created.
