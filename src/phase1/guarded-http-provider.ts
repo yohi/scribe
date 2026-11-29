@@ -210,26 +210,35 @@ export class GuardedHttpProvider implements CrawlProvider {
 
       const target = new URL(current);
       if (target.protocol !== "https:") throw new Error("only HTTPS acquisition is allowed");
-      const addresses = await this.transport.resolve(target.hostname);
-      if (!Array.isArray(addresses) || addresses.length === 0 ||
-        addresses.some((address) => !isPublicAddress(address))) {
-        throw new Error("DNS returned an unsafe, reserved, or invalid destination address");
-      }
-      const pinnedAddress = addresses[0];
       const remainingJobMs = this.jobTimeoutMs - (Date.now() - startedAt);
       if (remainingJobMs <= 0) throw new Error("guarded HTTP job exceeded its total execution deadline");
       const controller = new AbortController();
       const deadlineMs = Math.min(PROVIDER_REQUEST_DEADLINE_MS, remainingJobMs);
       const timer = setTimeout(() => controller.abort(), deadlineMs);
+      let pinnedAddress: string;
       let response: GuardedHttpResponse;
       try {
-        response = await this.transport.request(target, {
-          pinnedAddress,
-          maxBytes: MAX_PROVIDER_RESPONSE_BYTES,
-          signal: controller.signal,
-        });
+        const addresses = await withAbort(
+          this.transport.resolve(target.hostname),
+          controller.signal,
+        );
+        if (!Array.isArray(addresses) || addresses.length === 0 ||
+          addresses.some((address) => !isPublicAddress(address))) {
+          throw new Error("DNS returned an unsafe, reserved, or invalid destination address");
+        }
+        pinnedAddress = addresses[0]!;
+        response = await withAbort(
+          this.transport.request(target, {
+            pinnedAddress,
+            maxBytes: MAX_PROVIDER_RESPONSE_BYTES,
+            signal: controller.signal,
+          }),
+          controller.signal,
+        );
       } catch (error) {
-        if (controller.signal.aborted) throw new Error("guarded HTTP request deadline exceeded");
+        if (controller.signal.aborted) {
+          throw new Error("guarded HTTP request deadline exceeded during DNS resolution or request");
+        }
         throw error;
       } finally {
         clearTimeout(timer);
@@ -436,4 +445,22 @@ function headersToRecord(response: IncomingMessage): Record<string, string> {
     else if (Array.isArray(value)) result[key] = value.join(", ");
   }
   return result;
+}
+
+function withAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error("operation aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error("operation aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    operation.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }

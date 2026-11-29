@@ -233,6 +233,30 @@ test("provider bounds response bytes and aborts a stalled request at its deadlin
   assert.equal(observedAbort, true);
 });
 
+test("provider deadline also bounds a DNS resolver that never settles", async () => {
+  const stalledResolver: GuardedHttpTransport = {
+    resolve: async () => new Promise<readonly string[]>(() => {}),
+    request: async () => {
+      throw new Error("request must not run while DNS is unresolved");
+    },
+  };
+  const provider = new GuardedHttpProvider({
+    transport: stalledResolver,
+    preflight: enabledForOfflineTests,
+    runtimeSafetyVerified: true,
+    consumeOnce: { consumeOnce: async () => {} },
+    jobTimeoutMs: 30,
+  });
+  const crawl = acquirePages(provider, rootUrl, 20, { maxPolls: 1 });
+  const settled = await Promise.race([
+    crawl.then(() => true, () => true),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 150)),
+  ]);
+  assert.equal(settled, true, "crawl should finish without waiting for the resolver");
+  const result = await crawl;
+  assert.match(result.failures[0]?.reason ?? "", /deadline|DNS/i);
+});
+
 test("provider enforces page and depth ceilings and consumes approval once per job", async () => {
   const { transport } = transportFor(async (url) => response(url.href, `
     <h1>Page</h1><a href="${rootUrl}guide/">guide</a><a href="https://outside.example/">outside</a>
