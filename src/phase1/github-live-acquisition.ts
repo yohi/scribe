@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { buildBundle, verifyBundle, type BundleInput } from "./bundle.ts";
 import { createStoredZip, readStoredZip } from "./zip.ts";
 import {
+  assertApprovedGitHubLicense,
   GITHUB_DOCUMENT_COMMIT,
   GITHUB_DOCUMENT_PATHS,
   GITHUB_DOCUMENT_PROVIDER,
@@ -377,19 +378,15 @@ export function createGitHubDocumentAcquisition(dependencies: GitHubDocumentAcqu
 }
 
 function validateSourceResult(result: GitHubDocumentSourceResult): void {
-  if (!result || result.provider !== GITHUB_DOCUMENT_PROVIDER ||
+  if (!result?.license) throw new Error("GitHub provider result is missing its approved LICENSE");
+  assertApprovedGitHubLicense(result.license.sourceBytes, result.license.sha256);
+  if (result.provider !== GITHUB_DOCUMENT_PROVIDER ||
     result.repositoryUrl !== GITHUB_DOCUMENT_REPOSITORY_URL ||
     result.commit !== GITHUB_DOCUMENT_COMMIT || result.sourceIdentity !== GITHUB_DOCUMENT_SOURCE_IDENTITY ||
     result.license.path !== GITHUB_LICENSE_PATH || result.license.sourceUrl !==
       `https://raw.githubusercontent.com/anomalyco/opencode/${GITHUB_DOCUMENT_COMMIT}/${GITHUB_LICENSE_PATH}` ||
-    sha256(result.license.sourceBytes) !== result.license.sha256 ||
     gitBlobSha1(result.license.sourceBytes) !== result.license.gitBlobSha1 ||
     result.license.content !== new TextDecoder("utf-8", { fatal: true }).decode(result.license.sourceBytes) ||
-    !result.license.content.startsWith("MIT License") ||
-    !/Copyright\s*\(c\)\s*2025\s+opencode/i.test(result.license.content) ||
-    !/Permission is hereby granted, free of charge, to any person obtaining a copy/i.test(result.license.content) ||
-    !/THE SOFTWARE IS PROVIDED ["']AS IS["']/i.test(result.license.content) ||
-    !/WITHOUT WARRANTY OF ANY KIND/i.test(result.license.content) ||
     result.documents.length > GITHUB_DOCUMENT_PATHS.length ||
     !Number.isSafeInteger(result.requestCount) || result.requestCount < 1 || result.requestCount > 7) {
     throw new Error("GitHub provider result differs from its fixed identity");
@@ -402,6 +399,7 @@ function validateSourceResult(result: GitHubDocumentSourceResult): void {
       sha256(document.sourceBytes) !== document.originalSha256 ||
       gitBlobSha1(document.sourceBytes) !== document.gitBlobSha1 ||
       sha256(new TextEncoder().encode(document.markdown)) !== document.convertedSha256 ||
+      !document.markdown.trim() ||
       !/^[a-f0-9]{40}$/.test(document.gitBlobSha1)) {
       throw new Error("GitHub document result contains an unexpected path or invalid digest");
     }

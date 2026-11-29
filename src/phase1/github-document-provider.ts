@@ -13,6 +13,8 @@ export const GITHUB_DOCUMENT_REPOSITORY_URL = "https://github.com/anomalyco/open
 export const GITHUB_DOCUMENT_COMMIT = "1564bd56ea7e733e98f5a017aa9eb63d92e9f472";
 export const GITHUB_RAW_HOST = "raw.githubusercontent.com";
 export const GITHUB_LICENSE_PATH = "LICENSE";
+export const GITHUB_LICENSE_SHA256 = "625f0f619133f89bbbb2abe37369613dfa1885eba1e50d02170deb62bb42cb6b";
+const GITHUB_LICENSE_SIZE_BYTES = 1065;
 export const GITHUB_DOCUMENT_PATHS = [
   "services/site/src/docs/content/index.mdx",
   "services/site/src/docs/content/agents.mdx",
@@ -104,8 +106,8 @@ export function createGitHubDocumentProvider(options: GitHubDocumentProviderOpti
         () => requestCount,
         startedAt,
       );
+      assertApprovedGitHubLicense(licenseBytes);
       const licenseContent = decodeUtf8(licenseBytes);
-      assertMitLicense(licenseContent);
       const license: GitHubLicenseFile = {
         path: GITHUB_LICENSE_PATH,
         sourceUrl: licenseUrl,
@@ -134,6 +136,9 @@ export function createGitHubDocumentProvider(options: GitHubDocumentProviderOpti
           throw new Error("GitHub document collection exceeded the total byte limit");
         }
         const source = decodeUtf8(bytes);
+        if (!source.trim()) {
+          throw new Error(`GitHub document ${path} is empty`);
+        }
         assertNoConflictingRightsNotice(path, source);
         const markdown = source.replace(/\r\n?/g, "\n");
         if (hasMdxOnlySyntax(source)) {
@@ -244,13 +249,13 @@ function assertSafeResponse(
   }
 }
 
-function assertMitLicense(value: string): void {
-  const copyright = new RegExp(`Copyright\\s*\\(c\\)\\s*2025\\s+opencode`, "i");
-  if (!/^MIT License(?:\r?\n|$)/.test(value) || !copyright.test(value) ||
-    !/Permission is hereby granted, free of charge, to any person obtaining a copy/i.test(value) ||
-    !/THE SOFTWARE IS PROVIDED ["']AS IS["']/i.test(value) ||
-    !/WITHOUT WARRANTY OF ANY KIND/i.test(value)) {
-    throw new Error("fixed GitHub LICENSE is missing or does not match the approved MIT identity");
+export function assertApprovedGitHubLicense(bytes: Uint8Array, recordedSha256?: string): void {
+  const digest = bytes instanceof Uint8Array ? sha256(bytes) : "";
+  if (!(bytes instanceof Uint8Array) ||
+    bytes.byteLength !== GITHUB_LICENSE_SIZE_BYTES ||
+    digest !== GITHUB_LICENSE_SHA256 ||
+    (recordedSha256 !== undefined && recordedSha256 !== digest)) {
+    throw new Error("fixed GitHub LICENSE does not match the approved SHA-256 identity");
   }
 }
 

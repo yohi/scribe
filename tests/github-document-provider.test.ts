@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   createGitHubDocumentProvider,
@@ -12,17 +13,8 @@ import {
 } from "../src/phase1/github-document-provider.ts";
 
 const commit = "1564bd56ea7e733e98f5a017aa9eb63d92e9f472";
-const licenseText = `MIT License
-
-Copyright (c) 2025 opencode
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files, to deal in the Software
-without restriction, including without limitation the rights to use, copy,
-modify, merge, publish, distribute, sublicense, and/or sell copies.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
-`;
+const licenseBytes = readFileSync(new URL("./fixtures/opencode-LICENSE", import.meta.url));
+const licenseText = new TextDecoder("utf-8", { fatal: true }).decode(licenseBytes);
 
 function sourceUrl(path: string): string {
   return `https://${GITHUB_RAW_HOST}/anomalyco/opencode/${commit}/${path}`;
@@ -106,9 +98,24 @@ test("provider obtains and validates the fixed MIT license before requesting doc
   assert.deepEqual(requests.slice(1), GITHUB_DOCUMENT_PATHS.map(sourceUrl));
   assert.equal(reservations.length, 6);
   assert.equal(result.license.content, licenseText);
+  assert.equal(result.license.sourceBytes.byteLength, 1065);
   assert.equal(result.license.sha256, createHash("sha256").update(licenseText).digest("hex"));
+  assert.equal(result.license.sha256, "625f0f619133f89bbbb2abe37369613dfa1885eba1e50d02170deb62bb42cb6b");
+  assert.equal(result.license.gitBlobSha1, "6439474beed8e0271df9862eff97ffd70ec2464c");
+  assert.deepEqual(Buffer.from(result.license.sourceBytes), licenseBytes);
   assert.equal(result.documents.length, 5);
   assert.equal(result.requestCount, 6);
+});
+
+test("provider rejects an altered but otherwise valid MIT license before requesting documents", async () => {
+  const alteredLicense = licenseText.replace("Copyright (c) 2025 opencode", "Copyright (c) 2025 opencode altered");
+  const contents = new Map([
+    [GITHUB_LICENSE_PATH, alteredLicense],
+    ...GITHUB_DOCUMENT_PATHS.map((path) => [path, `# ${path}\n`] as const),
+  ]);
+  const { provider, requests } = makeProvider({ contents });
+  await assert.rejects(provider.acquire(), /license|approved|sha-?256/i);
+  assert.deepEqual(requests, [sourceUrl(GITHUB_LICENSE_PATH)]);
 });
 
 test("missing or non-MIT license stops before any document request", async () => {
@@ -117,6 +124,19 @@ test("missing or non-MIT license stops before any document request", async () =>
     const { provider, requests } = makeProvider({ contents });
     await assert.rejects(provider.acquire(), /license/i);
     assert.deepEqual(requests, [sourceUrl(GITHUB_LICENSE_PATH)]);
+  }
+});
+
+test("provider rejects empty or whitespace-only documents before requesting later files", async () => {
+  for (const emptyDocument of ["", " \n\t\r\n "]) {
+    const contents = new Map([
+      [GITHUB_LICENSE_PATH, licenseText],
+      [GITHUB_DOCUMENT_PATHS[0]!, emptyDocument],
+      ...GITHUB_DOCUMENT_PATHS.slice(1).map((path) => [path, `# ${path}\n`] as const),
+    ]);
+    const { provider, requests } = makeProvider({ contents });
+    await assert.rejects(provider.acquire(), /empty|blank|content/i);
+    assert.deepEqual(requests, [sourceUrl(GITHUB_LICENSE_PATH), sourceUrl(GITHUB_DOCUMENT_PATHS[0]!)]);
   }
 });
 

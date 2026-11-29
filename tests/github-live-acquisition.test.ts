@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   createGitHubDocumentAcquisition,
@@ -86,9 +87,7 @@ class MemorySql implements SqlExecutor {
 }
 
 function makeSource(): GitHubDocumentSourceResult {
-  const licenseBytes = new TextEncoder().encode(
-    'MIT License\n\nCopyright (c) 2025 opencode\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files, to deal in the Software without restriction.\n\nTHE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.\n',
-  );
+  const licenseBytes = readFileSync(new URL("./fixtures/opencode-LICENSE", import.meta.url));
   const gitBlobSha1 = (bytes: Uint8Array) =>
     createHash("sha1").update(Buffer.from(`blob ${bytes.byteLength}\0`)).update(bytes).digest("hex");
   const licenseUrl = `https://raw.githubusercontent.com/anomalyco/opencode/${GITHUB_DOCUMENT_COMMIT}/${GITHUB_LICENSE_PATH}`;
@@ -227,6 +226,40 @@ test("coordinator rejects a forged non-MIT license before any artifact write", a
   assert.equal(putCalled, false);
 });
 
+test("coordinator rejects an altered but otherwise valid MIT license before any artifact write", async () => {
+  const source = makeSource();
+  const alteredLicense = new TextEncoder().encode(
+    source.license.content.replace("Copyright (c) 2025 opencode", "Copyright (c) 2025 opencode altered"),
+  );
+  source.license.content = new TextDecoder().decode(alteredLicense);
+  source.license.sourceBytes = alteredLicense;
+  source.license.sha256 = createHash("sha256").update(alteredLicense).digest("hex");
+  source.license.gitBlobSha1 = createHash("sha1")
+    .update(Buffer.from(`blob ${alteredLicense.byteLength}\0`))
+    .update(alteredLicense)
+    .digest("hex");
+  let putCalled = false;
+  const acquisition = createGitHubDocumentAcquisition({
+    jobs: {
+      async create() {},
+      async markRunning() {},
+      async markComplete() {},
+      async markFailed() {},
+      async get() { return null; },
+    },
+    authorize: () => ({ async consumeOnce() {} }),
+    createProvider: () => ({ async acquire() { return source; } }),
+    reserveJobRow: async () => {},
+    storage: {
+      async put() { putCalled = true; },
+      async get() { return null; },
+    },
+  });
+  const result = await acquisition.acquire("one-time-github-token");
+  assert.equal(result.status, "failed");
+  assert.equal(putCalled, false);
+});
+
 test("coordinator does not publish an artifact when none of the fixed documents were acquired", async () => {
   const source = makeSource();
   source.documents = [];
@@ -252,6 +285,36 @@ test("coordinator does not publish an artifact when none of the fixed documents 
   const result = await acquisition.acquire("one-time-github-token");
   assert.equal(result.status, "failed");
   assert.equal(putCalled, false);
+});
+
+test("coordinator rejects a blank document before publishing or completing its Job", async () => {
+  const source = makeSource();
+  source.documents[0]!.markdown = " \n\t\r\n ";
+  source.documents[0]!.convertedSha256 = createHash("sha256")
+    .update(source.documents[0]!.markdown)
+    .digest("hex");
+  let putCalled = false;
+  let completeCalled = false;
+  const acquisition = createGitHubDocumentAcquisition({
+    jobs: {
+      async create() {},
+      async markRunning() {},
+      async markComplete() { completeCalled = true; },
+      async markFailed() {},
+      async get() { return null; },
+    },
+    authorize: () => ({ async consumeOnce() {} }),
+    createProvider: () => ({ async acquire() { return source; } }),
+    reserveJobRow: async () => {},
+    storage: {
+      async put() { putCalled = true; },
+      async get() { return null; },
+    },
+  });
+  const result = await acquisition.acquire("one-time-github-token");
+  assert.equal(result.status, "failed");
+  assert.equal(putCalled, false);
+  assert.equal(completeCalled, false);
 });
 
 test("coordinator verifies the Git blob identity separately from source SHA-256", async () => {
