@@ -7,6 +7,8 @@ export const MAX_MARKDOWN_TOTAL_BYTES = 2 * 1024 * 1024;
 export const MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
 export const MAX_ZIP_EXPANDED_BYTES = 20 * 1024 * 1024;
 export const PROVIDER_REQUEST_DEADLINE_MS = 10_000;
+export const MAX_HTTP_PROVIDER_CONCURRENCY = 1;
+export const MAX_CRAWL_DEPTH = 2;
 
 /** Count UTF-8 bytes without allocating an encoded copy, matching TextEncoder's
  * replacement of unpaired UTF-16 surrogates with U+FFFD.

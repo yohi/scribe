@@ -49,3 +49,11 @@ Official references (checked 2026-11-29; account behavior untested):
 - [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/)
 - [MarkItDown](https://github.com/microsoft/markitdown)
 - [Agent Compass](https://github.com/yohi/agent-compass)
+
+## Owner-approved Phase 1 direction (2026-11-29)
+
+This direction supersedes the initial Cloudflare-first acquisition/storage proposal above for Phase 1 feasibility. Neon Functions (Node.js 24 / TypeScript) is the primary runtime candidate, with a guarded HTTPS provider, Neon PostgreSQL for persistent job and one-time approval state, and private Neon Object Storage. Cloudflare Workers / Access remain frontend and authenticated-edge candidates; Browser Run `/crawl` stays **HOLD**. The existing bundle, manifest, SHA-256, ZIP, and fixture contracts remain the core.
+
+The limited offline implementation adds DNS/public-unicast validation, pinned TLS connections with hostname and peer checks, redirect revalidation, no proxy-based transport, bounded HTML/native-Markdown handling, persistent adapter interfaces, and a disabled-by-default Function handler. Existing Phase 1 ceilings remain 20 pages, depth 2, 256 KiB/page, 2 MiB Markdown total, 8 MiB bundle entries, and 20 MiB ZIP expansion; this HTTP provider is sequential (concurrency 1). No deployment, database schema application, bucket creation, object write, secret registration, trigger, live fetch, or billing change is included. The schema file is preparatory only. If a worker crashes with a queued/running row, an owner must verify that the worker is no longer active before invoking the repository's explicit stale-job recovery; no automatic recovery trigger or scheduler is configured.
+
+Node unit tests do not establish Neon-host runtime behavior. Live acquisition remains disabled until the deployed runtime’s DNS, socket pinning, TLS, peer-address, redirect, proxy, authentication, time, and resource behavior is separately demonstrated and approved. Free allowances and account quotas remain unverified; no paid fallback or upgrade is allowed.

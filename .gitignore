@@ -1,1 +1,6 @@
 phase1-artifacts/
+/node_modules/
+.env
+.env.*
+!.env.example
+!.env.*.example
