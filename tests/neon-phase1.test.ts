@@ -9,7 +9,7 @@ import {
 } from "../src/phase1/guarded-http-provider.ts";
 import { convertHtmlToMarkdown, extractPageLinks, sanitizeFetchedMarkdown } from "../src/phase1/html-markdown.ts";
 import { createNeonFunctionHandler } from "../src/phase1/neon-function.ts";
-import { NeonObjectStorage } from "../src/phase1/neon-storage.ts";
+import { createNeonS3Client, NeonObjectStorage } from "../src/phase1/neon-storage.ts";
 import {
   PostgresConsumeOnceAuthorization,
   PostgresJobRepository,
@@ -157,6 +157,17 @@ test("redirects are manual, re-resolved, and rejected when leaving the approved 
   assert.equal(calls.length, 1);
 });
 
+test("partial-content responses are recorded as failed, not complete pages", async () => {
+  const { transport } = transportFor(async (url) => response(url.href, "# Partial", undefined, {
+    status: 206,
+    headers: { "content-type": "text/markdown", "content-range": "bytes 0-8/100" },
+  }));
+  const { provider } = authorizedProvider(transport);
+  const result = await acquirePages(provider, rootUrl, 20, { maxPolls: 1 });
+  assert.equal(result.pages.length, 0);
+  assert.match(result.failures[0]?.reason ?? "", /partial|206|unexpected status/i);
+});
+
 test("valid in-scope redirects re-resolve and pin every hop", async () => {
   const resolvedHosts: string[] = [];
   let requestIndex = 0;
@@ -269,6 +280,36 @@ test("provider enforces page and depth ceilings and consumes approval once per j
   assert.equal(consumed(), 1);
 });
 
+test("provider binds approval and crawl to an immutable validated request snapshot", async () => {
+  const mutableRequest = {
+    ...crawlRequest,
+    options: { ...crawlRequest.options, includePatterns: [...crawlRequest.options.includePatterns] },
+    formats: [...crawlRequest.formats] as ["markdown"],
+    crawlPurposes: [...crawlRequest.crawlPurposes] as ["search"],
+  };
+  let approvedScope: { sourceUrl: string; pageLimit: number; depth: number } | undefined;
+  const { transport, calls } = transportFor(async (url) => response(url.href, "# Docs"));
+  const provider = new GuardedHttpProvider({
+    transport,
+    preflight: enabledForOfflineTests,
+    runtimeSafetyVerified: true,
+    consumeOnce: {
+      consumeOnce: async (scope) => {
+        approvedScope = scope;
+        mutableRequest.url = "https://outside.example/private/";
+        mutableRequest.limit = 1;
+        mutableRequest.depth = 1;
+      },
+    },
+    jobTimeoutMs: 2_000,
+  });
+  const jobId = await provider.submit(mutableRequest);
+  const result = await provider.page(jobId);
+  assert.deepEqual(approvedScope, { sourceUrl: rootUrl, pageLimit: 20, depth: 2 });
+  assert.equal(calls[0].url, rootUrl);
+  assert.equal(result.records.length, 1);
+});
+
 test("native Markdown is preserved and HTML is converted with safe bounded link extraction", () => {
   const html = `
     <html><head><script>alert(1)</script><style>body{display:none}</style></head>
@@ -280,6 +321,15 @@ test("native Markdown is preserved and HTML is converted with safe bounded link 
   assert.doesNotMatch(markdown, /alert\(1\)|display:none|noise/);
   assert.deepEqual(extractPageLinks(html, rootUrl), [`${rootUrl}next/`]);
   assert.equal(sanitizeFetchedMarkdown("# Already Markdown\n"), "# Already Markdown\n");
+});
+
+test("Markdown link scanning excludes images and remains safe on unmatched brackets", () => {
+  const markdown = `![image](${rootUrl}image.png) [guide](${rootUrl}guide/) ${"[".repeat(20_000)}`;
+  assert.deepEqual(
+    extractPageLinks(markdown, rootUrl, rootUrl, "text/markdown"),
+    [`${rootUrl}guide/`],
+  );
+  assert.equal(sanitizeFetchedMarkdown(markdown).includes("javascript:"), false);
 });
 
 test("PostgreSQL approval uses a hashed capability and conditional consume-once update", async () => {
@@ -296,7 +346,7 @@ test("PostgreSQL approval uses a hashed capability and conditional consume-once 
     pageLimit: 20,
     depth: 2,
   });
-  await approval.consumeOnce();
+  await approval.consumeOnce({ sourceUrl: rootUrl, pageLimit: 20, depth: 2 });
   assert.match(calls[0].sql, /UPDATE[\s\S]*consumed_at IS NULL[\s\S]*expires_at > now\(\)[\s\S]*RETURNING/i);
   assert.equal(calls[0].values[0], createHash("sha256").update(token).digest("hex"));
   assert.equal(JSON.stringify(calls[0].values).includes(token), false);
@@ -304,9 +354,30 @@ test("PostgreSQL approval uses a hashed capability and conditional consume-once 
 
   const unavailable: SqlExecutor = { query: async () => ({ rows: [], rowCount: 0 }) };
   await assert.rejects(
-    new PostgresConsumeOnceAuthorization(unavailable, token, { sourceUrl: rootUrl, pageLimit: 20, depth: 2 }).consumeOnce(),
+    new PostgresConsumeOnceAuthorization(unavailable, token, { sourceUrl: rootUrl, pageLimit: 20, depth: 2 })
+      .consumeOnce({ sourceUrl: rootUrl, pageLimit: 20, depth: 2 }),
     /already|expired|unavailable|approval/i,
   );
+});
+
+test("PostgreSQL approval rejects a submitted crawl broader than its approved scope", async () => {
+  let queries = 0;
+  const db: SqlExecutor = {
+    query: async () => {
+      queries += 1;
+      return { rows: [{ approval_id: "approval-1" }], rowCount: 1 };
+    },
+  };
+  const approval = new PostgresConsumeOnceAuthorization(db, "offline-test-approval-token", {
+    sourceUrl: rootUrl,
+    pageLimit: 1,
+    depth: 1,
+  });
+  await assert.rejects(
+    approval.consumeOnce({ sourceUrl: rootUrl, pageLimit: 20, depth: 2 }),
+    /approved|scope|limit/i,
+  );
+  assert.equal(queries, 0);
 });
 
 test("PostgreSQL job repository inserts bounded status and schema permits only one active job", async () => {
@@ -379,7 +450,11 @@ test("Neon Object Storage uses private S3 commands and refuses unsafe keys or ov
     send: async (command: { constructor: { name: string }; input: Record<string, unknown> }) => {
       commands.push({ name: command.constructor.name, input: command.input });
       if (command.constructor.name === "GetObjectCommand") {
-        return { Body: { transformToByteArray: async () => new Uint8Array([1, 2, 3]) }, ContentLength: 3 };
+        return {
+          Body: { transformToByteArray: async () => new Uint8Array([1, 2, 3]) },
+          ContentLength: 3,
+          Metadata: { sha256: createHash("sha256").update(new Uint8Array([1, 2, 3])).digest("hex") },
+        };
       }
       return {};
     },
@@ -392,4 +467,70 @@ test("Neon Object Storage uses private S3 commands and refuses unsafe keys or ov
   assert.equal(Object.hasOwn(commands[0].input, "ACL"), false);
   await assert.rejects(storage.put("../public.zip", new Uint8Array([1]), "application/zip"), /key|path/i);
   await assert.rejects(storage.put("huge.zip", new Uint8Array(8 * 1024 * 1024 + 1), "application/zip"), /size|byte limit/i);
+
+  const missingDigestStorage = new NeonObjectStorage({
+    send: async () => ({
+      Body: { transformToByteArray: async () => new Uint8Array([1, 2, 3]) },
+      ContentLength: 3,
+    }),
+  }, "private-scribe");
+  await assert.rejects(missingDigestStorage.get("snapshots/s1/bundle.zip"), /SHA-256|digest/i);
+  assert.throws(() => createNeonS3Client({
+    AWS_ENDPOINT_URL_S3: "https://storage.example/prefix",
+    AWS_REGION: "us-east-1",
+    AWS_ACCESS_KEY_ID: "offline-test",
+    AWS_SECRET_ACCESS_KEY: "offline-test",
+  }), /origin|path/i);
+
+  let bodyDestroyed = false;
+  const invalidMetadataStorage = new NeonObjectStorage({
+    send: async () => ({
+      Body: {
+        transformToByteArray: async () => new Uint8Array(),
+        destroy: () => { bodyDestroyed = true; },
+      },
+      ContentLength: Number.MAX_SAFE_INTEGER,
+    }),
+  }, "private-scribe");
+  await assert.rejects(invalidMetadataStorage.get("snapshots/s1/bundle.zip"), /metadata|byte limit/i);
+  assert.equal(bodyDestroyed, true);
+});
+
+test("PostgreSQL job repository rejects unsafe artifact keys and supports explicit stale recovery", async () => {
+  const calls: Array<{ sql: string; values: readonly unknown[] }> = [];
+  const db: SqlExecutor = {
+    query: async (sql, values = []) => {
+      calls.push({ sql, values });
+      return { rows: [{ job_id: "job-1" }], rowCount: 1 };
+    },
+  };
+  const jobs = new PostgresJobRepository(db);
+  await assert.rejects(jobs.markComplete("job-1", "../bundle.zip", "a".repeat(64)), /artifact|key|path/i);
+  assert.equal(calls.length, 0);
+  await jobs.failStaleJobs(new Date("2026-11-28T00:00:00.000Z"));
+  assert.match(calls[0].sql, /status IN \('queued', 'running'\)[\s\S]*updated_at < \$1/i);
+});
+
+test("Neon Function cancels and rejects a stalled authenticated request body", async () => {
+  const handler = createNeonFunctionHandler({
+    apiToken: "test-only-token",
+    enabled: true,
+    requestBodyTimeoutMs: 30,
+    dispatch: async () => Response.json({ ok: true }),
+  });
+  const request = new Request("https://function.invalid/api/v1/crawl", {
+    method: "POST",
+    headers: { authorization: "Bearer test-only-token" },
+    body: new ReadableStream<Uint8Array>({
+      start() {},
+      cancel() {},
+    }),
+    duplex: "half",
+  } as RequestInit);
+  const result = await Promise.race([
+    handler(request),
+    new Promise<Response | null>((resolve) => setTimeout(() => resolve(null), 150)),
+  ]);
+  assert.ok(result, "handler should not wait indefinitely for an authenticated request body");
+  assert.equal(result.status, 408);
 });

@@ -60,7 +60,11 @@ export class CloudflareBrowserRunProvider implements CrawlProvider {
     if (!isSafeCrawlRequest(input)) throw new Error("live crawl request violates the approved scope or limits");
     if (this.hasSubmitted) throw new Error("only one live crawl submission is allowed per provider instance");
     this.hasSubmitted = true;
-    await this.consumeOnce.consumeOnce();
+    await this.consumeOnce.consumeOnce({
+      sourceUrl: input.url,
+      pageLimit: input.limit,
+      depth: input.depth,
+    });
     const response = await this.call("/browser-run/crawl", {
       method: "POST",
       body: JSON.stringify(input),

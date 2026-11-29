@@ -5,9 +5,15 @@ export interface LiveAuthorization {
   networkSafetyVerified: boolean;
 }
 
+export interface CrawlAuthorizationScope {
+  sourceUrl: string;
+  pageLimit: number;
+  depth: number;
+}
+
 export interface ConsumeOnceAuthorization {
   /** Permanently consume the one approved submission; reject on every uncertainty. */
-  consumeOnce(): Promise<void>;
+  consumeOnce(scope?: CrawlAuthorizationScope): Promise<void>;
 }
 
 export function isLiveCrawlAuthorized(preflight: LiveAuthorization): boolean {

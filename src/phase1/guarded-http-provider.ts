@@ -98,12 +98,18 @@ export class GuardedHttpProvider implements CrawlProvider {
     }
     if (!isSafeRequest(request)) throw new Error("acquisition request violates the approved OpenCode docs scope or limits");
     if (this.hasSubmitted) throw new Error("only one live job is allowed per provider instance");
+    const approvedRequest = snapshotCrawlRequest(request);
+    if (!isSafeRequest(approvedRequest)) throw new Error("acquisition request changed while being validated");
     this.hasSubmitted = true;
-    await this.consumeOnce.consumeOnce();
+    await this.consumeOnce.consumeOnce({
+      sourceUrl: approvedRequest.url,
+      pageLimit: approvedRequest.limit,
+      depth: approvedRequest.depth,
+    });
 
     const jobId = `guarded-${crypto.randomUUID()}`;
     this.jobId = jobId;
-    this.result = await this.runBoundedCrawl(request);
+    this.result = await this.runBoundedCrawl(approvedRequest);
     return jobId;
   }
 
@@ -151,10 +157,20 @@ export class GuardedHttpProvider implements CrawlProvider {
         const markdown = fetched.markdown;
         const pageBytes = utf8ByteLength(markdown);
         if (pageBytes > MAX_MARKDOWN_PAGE_BYTES) throw new Error("Markdown page exceeded byte limit");
-        totalMarkdownBytes += pageBytes;
-        if (totalMarkdownBytes > MAX_MARKDOWN_TOTAL_BYTES) {
+        if (pageBytes > MAX_MARKDOWN_TOTAL_BYTES - totalMarkdownBytes) {
           throw new Error("Markdown collection exceeded byte limit");
         }
+
+        let links: string[] = [];
+        if (current.depth < request.depth) {
+          links = extractPageLinks(
+            fetched.source,
+            request.url,
+            fetched.finalUrl,
+            fetched.contentType,
+          );
+        }
+        totalMarkdownBytes += pageBytes;
         records.push({
           url: current.url,
           status: "completed",
@@ -162,14 +178,7 @@ export class GuardedHttpProvider implements CrawlProvider {
           markdown,
           metadata: { url: fetched.finalUrl, status: fetched.status },
         });
-
         if (current.depth < request.depth) {
-          const links = extractPageLinks(
-            fetched.source,
-            request.url,
-            fetched.finalUrl,
-            fetched.contentType,
-          );
           for (const url of links) {
             const canonical = canonicalPageUrl(url);
             if (discovered.has(canonical)) continue;
@@ -268,6 +277,9 @@ export class GuardedHttpProvider implements CrawlProvider {
         current = next.href;
         continue;
       }
+      if (response.status === 206) {
+        throw new Error("partial content response (HTTP 206) cannot be treated as a complete page");
+      }
       if (response.status < 200 || response.status >= 300) {
         throw new Error(`source returned HTTP ${response.status}`);
       }
@@ -335,6 +347,24 @@ function isSafeRequest(request: CrawlRequest): boolean {
     request.options.includePatterns[0] === `${root.origin}${root.pathname}**`;
 }
 
+function snapshotCrawlRequest(request: CrawlRequest): CrawlRequest {
+  return {
+    url: request.url,
+    limit: request.limit,
+    depth: request.depth,
+    render: request.render,
+    formats: [...request.formats] as ["markdown"],
+    source: request.source,
+    crawlPurposes: [...request.crawlPurposes] as ["search"],
+    contentUse: request.contentUse,
+    options: {
+      includeExternalLinks: request.options.includeExternalLinks,
+      includeSubdomains: request.options.includeSubdomains,
+      includePatterns: [...request.options.includePatterns],
+    },
+  };
+}
+
 class NodePinnedHttpsTransport implements GuardedHttpTransport {
   async resolve(hostname: string): Promise<readonly string[]> {
     const addresses = await lookup(hostname, { all: true, verbatim: true });
@@ -350,6 +380,11 @@ class NodePinnedHttpsTransport implements GuardedHttpTransport {
       let connectionCallbackCalled = false;
 
       agent.createConnection = ((_, callback) => {
+        if (options.signal.aborted) {
+          connectionCallbackCalled = true;
+          callback?.(new Error("TLS connection aborted before connect"));
+          return undefined;
+        }
         const socket = tlsConnect({
           host: pinnedAddress,
           port: 443,
@@ -360,11 +395,15 @@ class NodePinnedHttpsTransport implements GuardedHttpTransport {
           family,
         });
         const failConnection = (error: Error) => {
-          if (connectionCallbackCalled) return;
-          connectionCallbackCalled = true;
-          socket.destroy();
-          callback?.(error);
+          if (!connectionCallbackCalled) {
+            connectionCallbackCalled = true;
+            callback?.(error);
+          }
+          if (!socket.destroyed) socket.destroy(error);
         };
+        const onAbort = () => failConnection(new Error("TLS connection aborted by request deadline"));
+        options.signal.addEventListener("abort", onAbort, { once: true });
+        socket.once("close", () => options.signal.removeEventListener("abort", onAbort));
         socket.once("secureConnect", () => {
           if (!socket.authorized || !sameAddress(socket.remoteAddress ?? "", pinnedAddress)) {
             failConnection(new Error("TLS connection peer did not match the pinned public IP"));

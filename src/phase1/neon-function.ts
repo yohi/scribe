@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { MAX_PROVIDER_RESPONSE_BYTES } from "./limits.ts";
+import { MAX_PROVIDER_RESPONSE_BYTES, PROVIDER_REQUEST_DEADLINE_MS } from "./limits.ts";
 
 const DEFAULT_MAX_REQUEST_BYTES = 64 * 1024;
 
@@ -7,14 +7,20 @@ export interface NeonFunctionOptions {
   apiToken?: string;
   enabled?: boolean;
   maxRequestBytes?: number;
+  requestBodyTimeoutMs?: number;
   dispatch?: (request: Request) => Promise<Response>;
 }
 
 export function createNeonFunctionHandler(options: NeonFunctionOptions) {
   const maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
+  const requestBodyTimeoutMs = options.requestBodyTimeoutMs ?? PROVIDER_REQUEST_DEADLINE_MS;
   if (!Number.isSafeInteger(maxRequestBytes) || maxRequestBytes < 1 ||
     maxRequestBytes > MAX_PROVIDER_RESPONSE_BYTES) {
     throw new Error("Neon Function request byte limit is invalid");
+  }
+  if (!Number.isSafeInteger(requestBodyTimeoutMs) || requestBodyTimeoutMs < 1 ||
+    requestBodyTimeoutMs > PROVIDER_REQUEST_DEADLINE_MS) {
+    throw new Error("Neon Function request-body deadline is invalid");
   }
 
   return async (request: Request): Promise<Response> => {
@@ -28,13 +34,18 @@ export function createNeonFunctionHandler(options: NeonFunctionOptions) {
     if (options.enabled !== true || !options.dispatch) {
       return jsonError("Neon runtime is disabled pending owner preflight and runtime safety verification", 503);
     }
-    const body = await readBoundedBody(request, maxRequestBytes);
-    if (body === null) return jsonError("Request body exceeds the configured byte limit", 413);
+    const body = await readBoundedBody(request, maxRequestBytes, requestBodyTimeoutMs);
+    if ("error" in body) {
+      if (body.error === "too_large") return jsonError("Request body exceeds the configured byte limit", 413);
+      if (body.error === "deadline") return jsonError("Request body deadline exceeded", 408);
+      return jsonError("Request body could not be read", 400);
+    }
     try {
       const boundedRequest = new Request(request.url, {
         method: request.method,
         headers: request.headers,
-        body,
+        body: body.bytes,
+        signal: request.signal,
       });
       return withPrivateHeaders(await options.dispatch(boundedRequest));
     } catch {
@@ -51,25 +62,43 @@ function hasBearerToken(header: string | null, expectedToken: string): boolean {
   return timingSafeEqual(expectedDigest, suppliedDigest);
 }
 
-async function readBoundedBody(request: Request, maxBytes: number): Promise<Uint8Array | null> {
-  if (!request.body) return new Uint8Array();
+type ReadBodyResult =
+  | { bytes: Uint8Array }
+  | { error: "too_large" | "deadline" | "read_failed" };
+
+async function readBoundedBody(
+  request: Request,
+  maxBytes: number,
+  timeoutMs: number,
+): Promise<ReadBodyResult> {
+  if (!request.body) return { bytes: new Uint8Array() };
   const reader = request.body.getReader();
   let total = 0;
   const chunks: Uint8Array[] = [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let onAbort: (() => void) | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new Error("request body deadline exceeded"));
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+  });
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await Promise.race([reader.read(), deadline]);
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        return null;
+        void reader.cancel().catch(() => {});
+        return { error: "too_large" };
       }
       chunks.push(value);
     }
   } catch {
-    return null;
+    void reader.cancel().catch(() => {});
+    return { error: controller.signal.aborted ? "deadline" : "read_failed" };
   } finally {
+    clearTimeout(timer);
+    if (onAbort) controller.signal.removeEventListener("abort", onAbort);
     reader.releaseLock();
   }
   const bytes = new Uint8Array(total);
@@ -78,7 +107,7 @@ async function readBoundedBody(request: Request, maxBytes: number): Promise<Uint
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return bytes;
+  return { bytes };
 }
 
 function withPrivateHeaders(response: Response): Response {

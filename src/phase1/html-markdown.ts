@@ -42,6 +42,9 @@ export function extractPageLinks(
   baseUrl = rootUrl,
   contentType = "text/html",
 ): string[] {
+  if (utf8ByteLength(content) > MAX_PROVIDER_RESPONSE_BYTES) {
+    throw new Error("link-discovery input exceeded provider response byte limit");
+  }
   const links = new Set<string>();
   const add = (raw: string) => {
     const candidate = raw.trim();
@@ -58,9 +61,9 @@ export function extractPageLinks(
   if (/text\/markdown|text\/plain/i.test(contentType)) {
     // Link discovery from Markdown supports the common inline-link form. It is
     // discovery only; unsupported/reference-style links do not become requests.
-    for (const match of content.matchAll(/!?\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^)]*["'])?\s*\)/g)) {
-      add(match[1]);
-    }
+    transformMarkdownLinks(content, (destination, isImage) => {
+      if (!isImage) add(destination);
+    });
     return [...links];
   }
 
@@ -98,9 +101,48 @@ export function sanitizeFetchedMarkdown(markdown: string): string {
 }
 
 function removeUnsafeMarkdownLinks(markdown: string): string {
-  return markdown.replace(/(!?)\[([^\]]*)\]\(([^)]*)\)/g, (_whole, image: string, label: string, destination: string) => {
-    const target = destination.trim().replace(/^<|>$/g, "");
-    if (/^(?:javascript|data|vbscript|file):/i.test(target)) return label;
-    return `${image}[${label}](${destination})`;
-  });
+  return transformMarkdownLinks(markdown, () => {});
+}
+
+function transformMarkdownLinks(
+  markdown: string,
+  onLink: (destination: string, isImage: boolean) => void,
+): string {
+  const output: string[] = [];
+  let outputOffset = 0;
+  let openBracket = -1;
+  let isImage = false;
+
+  for (let index = 0; index < markdown.length; index += 1) {
+    if (markdown[index] === "[" && (index === 0 || markdown[index - 1] !== "\\")) {
+      openBracket = index;
+      isImage = index > 0 && markdown[index - 1] === "!" &&
+        (index < 2 || markdown[index - 2] !== "\\");
+      continue;
+    }
+    if (markdown[index] !== "]" || openBracket < 0 || markdown[index + 1] !== "(") continue;
+
+    const closeParen = markdown.indexOf(")", index + 2);
+    if (closeParen < 0) break;
+    const rawDestination = markdown.slice(index + 2, closeParen).trim();
+    const angleEnd = rawDestination.indexOf(">");
+    const destination = rawDestination.startsWith("<")
+      ? rawDestination.slice(1, angleEnd < 0 ? rawDestination.length : angleEnd)
+      : rawDestination.split(/\s/, 1)[0] ?? "";
+    const label = markdown.slice(openBracket + 1, index);
+    const prefixStart = isImage ? openBracket - 1 : openBracket;
+    output.push(markdown.slice(outputOffset, prefixStart));
+    onLink(destination, isImage);
+    if (/^(?:javascript|data|vbscript|file):/i.test(destination)) {
+      output.push(label);
+    } else {
+      output.push(markdown.slice(prefixStart, closeParen + 1));
+    }
+    outputOffset = closeParen + 1;
+    index = closeParen;
+    openBracket = -1;
+    isImage = false;
+  }
+  output.push(markdown.slice(outputOffset));
+  return output.join("");
 }

@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { ConsumeOnceAuthorization } from "./preflight.ts";
+import { isSafeBundlePath } from "./bundle.ts";
 import { MAX_CRAWL_PAGES } from "./limits.ts";
 import { validateScopedUrl } from "./url.ts";
 
@@ -79,8 +80,13 @@ export class PostgresConsumeOnceAuthorization implements ConsumeOnceAuthorizatio
     this.depth = request.depth;
   }
 
-  async consumeOnce(): Promise<void> {
+  async consumeOnce(scope?: { sourceUrl: string; pageLimit: number; depth: number }): Promise<void> {
     if (this.consumed) throw new Error("crawl authorization was already consumed");
+    if (!scope || scope.sourceUrl !== this.sourceUrl ||
+      !Number.isInteger(scope.pageLimit) || scope.pageLimit < 1 || scope.pageLimit > this.pageLimit ||
+      !Number.isInteger(scope.depth) || scope.depth < 1 || scope.depth > this.depth) {
+      throw new Error("submitted crawl exceeds or differs from the approved authorization scope");
+    }
     let result: Awaited<ReturnType<SqlExecutor["query"]>>;
     try {
       result = await this.db.query(
@@ -94,7 +100,7 @@ export class PostgresConsumeOnceAuthorization implements ConsumeOnceAuthorizatio
            AND revoked_at IS NULL
            AND expires_at > now()
          RETURNING approval_id`,
-        [this.tokenDigest, this.sourceUrl, this.pageLimit, this.depth],
+        [this.tokenDigest, scope.sourceUrl, scope.pageLimit, scope.depth],
       );
     } catch {
       throw new Error("crawl authorization storage is unavailable; operation blocked");
@@ -150,7 +156,8 @@ export class PostgresJobRepository {
   }
 
   async markComplete(jobId: string, objectKey: string, bundleSha256: string): Promise<void> {
-    if (!objectKey || objectKey.length > 512 || !/^[a-f0-9]{64}$/.test(bundleSha256)) {
+    if (!objectKey || objectKey.length > 512 || !isSafeBundlePath(objectKey) ||
+      !/^[a-f0-9]{64}$/.test(bundleSha256)) {
       throw new Error("completed job artifact metadata is invalid");
     }
     const result = await this.db.query(
@@ -173,6 +180,22 @@ export class PostgresJobRepository {
       [jobId, errorCode],
     );
     if (result.rows.length !== 1) throw new Error("job failure transition was rejected");
+  }
+
+  /** Owner-invoked recovery only; caller must first confirm the worker is no longer active. */
+  async failStaleJobs(updatedBefore: Date): Promise<number> {
+    if (!(updatedBefore instanceof Date) || !Number.isFinite(updatedBefore.getTime()) ||
+      updatedBefore.getTime() >= Date.now()) {
+      throw new Error("stale-job recovery cutoff must be a past timestamp");
+    }
+    const result = await this.db.query(
+      `UPDATE scribe_phase1_jobs
+       SET status = 'failed', error_code = 'stale_timeout', updated_at = now()
+       WHERE status IN ('queued', 'running') AND updated_at < $1
+       RETURNING job_id`,
+      [updatedBefore],
+    );
+    return result.rows.length;
   }
 
   async get(jobId: string): Promise<StoredPhase1Job | null> {

@@ -30,8 +30,8 @@ export function createNeonS3Client(environment: NeonStorageEnvironment): S3Clien
     throw new Error("Neon Object Storage endpoint is invalid");
   }
   if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password ||
-    endpoint.search || endpoint.hash || endpoint.port) {
-    throw new Error("Neon Object Storage endpoint must be a credential-free HTTPS origin");
+    endpoint.pathname !== "/" || endpoint.search || endpoint.hash || endpoint.port) {
+    throw new Error("Neon Object Storage endpoint must be a credential-free HTTPS origin without a path");
   }
   const config: S3ClientConfig = {
     endpoint: endpoint.origin,
@@ -93,16 +93,26 @@ export class NeonObjectStorage {
       if (isMissingObject(error)) return null;
       throw new Error("private object read failed");
     }
-    if (result.ContentLength === undefined || result.ContentLength > this.maxObjectBytes ||
-      !result.Body || typeof result.Body.transformToByteArray !== "function") {
+    const body = result.Body;
+    if (!Number.isSafeInteger(result.ContentLength) || result.ContentLength! < 0 ||
+      result.ContentLength! > this.maxObjectBytes || !body ||
+      typeof body.transformToByteArray !== "function") {
+      discardBody(body);
       throw new Error("stored object metadata is missing or exceeds the byte limit");
     }
-    const bytes = await result.Body.transformToByteArray();
+    let bytes: Uint8Array;
+    try {
+      bytes = await body.transformToByteArray();
+    } catch {
+      discardBody(body);
+      throw new Error("private object body could not be read");
+    }
     if (bytes.byteLength !== result.ContentLength || bytes.byteLength > this.maxObjectBytes) {
       throw new Error("stored object size did not match bounded metadata");
     }
     const expectedDigest = result.Metadata?.sha256;
-    if (expectedDigest && expectedDigest !== sha256(bytes)) {
+    if (typeof expectedDigest !== "string" || !/^[a-f0-9]{64}$/.test(expectedDigest) ||
+      expectedDigest !== sha256(bytes)) {
       throw new Error("stored object SHA-256 verification failed");
     }
     return bytes;
@@ -122,4 +132,13 @@ function sha256(bytes: Uint8Array): string {
 function isMissingObject(error: unknown): boolean {
   return typeof error === "object" && error !== null &&
     "name" in error && ["NoSuchKey", "NotFound"].includes(String(error.name));
+}
+
+function discardBody(body: unknown): void {
+  if (typeof body !== "object" || body === null) return;
+  if ("destroy" in body && typeof body.destroy === "function") {
+    body.destroy();
+  } else if ("cancel" in body && typeof body.cancel === "function") {
+    void Promise.resolve(body.cancel()).catch(() => {});
+  }
 }
