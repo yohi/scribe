@@ -1,0 +1,105 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { MAX_PROVIDER_RESPONSE_BYTES } from "./limits.ts";
+
+const DEFAULT_MAX_REQUEST_BYTES = 64 * 1024;
+
+export interface NeonFunctionOptions {
+  apiToken?: string;
+  enabled?: boolean;
+  maxRequestBytes?: number;
+  dispatch?: (request: Request) => Promise<Response>;
+}
+
+export function createNeonFunctionHandler(options: NeonFunctionOptions) {
+  const maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
+  if (!Number.isSafeInteger(maxRequestBytes) || maxRequestBytes < 1 ||
+    maxRequestBytes > MAX_PROVIDER_RESPONSE_BYTES) {
+    throw new Error("Neon Function request byte limit is invalid");
+  }
+
+  return async (request: Request): Promise<Response> => {
+    if (!options.apiToken) return jsonError("Function authentication is not configured", 503);
+    if (!hasBearerToken(request.headers.get("authorization"), options.apiToken)) {
+      return jsonError("Unauthorized", 401);
+    }
+    if (request.method !== "POST" || new URL(request.url).pathname !== "/api/v1/crawl") {
+      return jsonError("Not found", 404);
+    }
+    if (options.enabled !== true || !options.dispatch) {
+      return jsonError("Neon runtime is disabled pending owner preflight and runtime safety verification", 503);
+    }
+    const body = await readBoundedBody(request, maxRequestBytes);
+    if (body === null) return jsonError("Request body exceeds the configured byte limit", 413);
+    try {
+      const boundedRequest = new Request(request.url, {
+        method: request.method,
+        headers: request.headers,
+        body,
+      });
+      return withPrivateHeaders(await options.dispatch(boundedRequest));
+    } catch {
+      return jsonError("Request could not be completed", 503);
+    }
+  };
+}
+
+function hasBearerToken(header: string | null, expectedToken: string): boolean {
+  if (!header || !/^Bearer [^\s]+$/i.test(header)) return false;
+  const supplied = header.slice(7);
+  const expectedDigest = createHash("sha256").update(expectedToken, "utf8").digest();
+  const suppliedDigest = createHash("sha256").update(supplied, "utf8").digest();
+  return timingSafeEqual(expectedDigest, suppliedDigest);
+}
+
+async function readBoundedBody(request: Request, maxBytes: number): Promise<Uint8Array | null> {
+  if (!request.body) return new Uint8Array();
+  const reader = request.body.getReader();
+  let total = 0;
+  const chunks: Uint8Array[] = [];
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+function withPrivateHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set("Cache-Control", "no-store");
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Referrer-Policy", "no-referrer");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function jsonError(message: string, status: number): Response {
+  return Response.json({ error: message }, {
+    status,
+    headers: {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}

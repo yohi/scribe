@@ -1,0 +1,439 @@
+import { lookup } from "node:dns/promises";
+import { request as httpsRequest, Agent } from "node:https";
+import type { IncomingMessage } from "node:http";
+import { connect as tlsConnect, checkServerIdentity } from "node:tls";
+import ipaddr from "ipaddr.js";
+import type { CrawlJob, CrawlPage, CrawlProvider, CrawlRecord, CrawlRequest } from "./crawl.ts";
+import { isLiveCrawlAuthorized, type ConsumeOnceAuthorization, type LiveAuthorization } from "./preflight.ts";
+import {
+  MAX_CRAWL_PAGES,
+  MAX_CRAWL_DEPTH,
+  MAX_MARKDOWN_PAGE_BYTES,
+  MAX_MARKDOWN_TOTAL_BYTES,
+  MAX_PROVIDER_RECORDS_PER_PAGE,
+  MAX_PROVIDER_RESPONSE_BYTES,
+  PROVIDER_REQUEST_DEADLINE_MS,
+  utf8ByteLength,
+} from "./limits.ts";
+import { decodeText, extractPageLinks, isNativeMarkdown, sanitizeFetchedMarkdown, convertHtmlToMarkdown } from "./html-markdown.ts";
+import { canonicalPageUrl, validateScopedUrl } from "./url.ts";
+
+export const MAX_CRAWL_JOB_DURATION_MS = 5 * 60 * 1_000;
+const MAX_REDIRECTS = 5;
+const DENY_CONSUME_ONCE: ConsumeOnceAuthorization = {
+  consumeOnce: async () => {
+    throw new Error("live acquisition blocked: no persistent consume-once authorization is configured");
+  },
+};
+
+export interface GuardedHttpResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: Uint8Array;
+  remoteAddress: string;
+  tlsAuthorized: boolean;
+}
+
+export interface GuardedHttpRequestOptions {
+  pinnedAddress: string;
+  maxBytes: number;
+  signal: AbortSignal;
+}
+
+export interface GuardedHttpTransport {
+  resolve(hostname: string): Promise<readonly string[]>;
+  request(url: URL, options: GuardedHttpRequestOptions): Promise<GuardedHttpResponse>;
+}
+
+export interface GuardedHttpProviderOptions {
+  transport?: GuardedHttpTransport;
+  preflight?: LiveAuthorization;
+  runtimeSafetyVerified?: boolean;
+  consumeOnce?: ConsumeOnceAuthorization;
+  jobTimeoutMs?: number;
+}
+
+interface QueuedUrl {
+  url: string;
+  depth: number;
+}
+
+interface CompletedJob {
+  records: CrawlRecord[];
+  total: number;
+  finished: number;
+}
+
+export class GuardedHttpProvider implements CrawlProvider {
+  readonly name = "guarded-http";
+  private readonly transport: GuardedHttpTransport;
+  private readonly preflight: LiveAuthorization;
+  private readonly runtimeSafetyVerified: boolean;
+  private readonly consumeOnce: ConsumeOnceAuthorization;
+  private readonly jobTimeoutMs: number;
+  private hasSubmitted = false;
+  private jobId?: string;
+  private result?: CompletedJob;
+
+  constructor(options: GuardedHttpProviderOptions = {}) {
+    this.transport = options.transport ?? new NodePinnedHttpsTransport();
+    this.preflight = options.preflight ?? {
+      liveEnabled: false,
+      planVerified: false,
+      budgetVerified: false,
+      networkSafetyVerified: false,
+    };
+    this.runtimeSafetyVerified = options.runtimeSafetyVerified ?? false;
+    this.consumeOnce = options.consumeOnce ?? DENY_CONSUME_ONCE;
+    this.jobTimeoutMs = options.jobTimeoutMs ?? MAX_CRAWL_JOB_DURATION_MS;
+    if (!Number.isInteger(this.jobTimeoutMs) || this.jobTimeoutMs < 1 ||
+      this.jobTimeoutMs > MAX_CRAWL_JOB_DURATION_MS) {
+      throw new Error(`job deadline must be between 1 and ${MAX_CRAWL_JOB_DURATION_MS} ms`);
+    }
+  }
+
+  async submit(request: CrawlRequest): Promise<string> {
+    if (!isLiveCrawlAuthorized(this.preflight) || !this.runtimeSafetyVerified) {
+      throw new Error("live acquisition blocked: explicit preflight and runtime safety verification are required");
+    }
+    if (!isSafeRequest(request)) throw new Error("acquisition request violates the approved OpenCode docs scope or limits");
+    if (this.hasSubmitted) throw new Error("only one live job is allowed per provider instance");
+    this.hasSubmitted = true;
+    await this.consumeOnce.consumeOnce();
+
+    const jobId = `guarded-${crypto.randomUUID()}`;
+    this.jobId = jobId;
+    this.result = await this.runBoundedCrawl(request);
+    return jobId;
+  }
+
+  async poll(jobId: string): Promise<CrawlJob> {
+    this.assertJobId(jobId);
+    if (!this.result) throw new Error("guarded HTTP job is not complete");
+    return {
+      status: "completed",
+      id: jobId,
+      total: this.result.total,
+      finished: this.result.finished,
+    };
+  }
+
+  async page(jobId: string, cursor?: number): Promise<CrawlPage> {
+    this.assertJobId(jobId);
+    if (cursor !== undefined) throw new Error("guarded HTTP provider has no additional result pages");
+    if (!this.result) throw new Error("guarded HTTP job is not complete");
+    return {
+      records: this.result.records,
+      total: this.result.total,
+      finished: this.result.finished,
+    };
+  }
+
+  private assertJobId(jobId: string): void {
+    if (!this.jobId || jobId !== this.jobId) throw new Error("invalid guarded HTTP job ID");
+  }
+
+  private async runBoundedCrawl(request: CrawlRequest): Promise<CompletedJob> {
+    const startedAt = Date.now();
+    const queue: QueuedUrl[] = [{ url: canonicalPageUrl(request.url), depth: 0 }];
+    const discovered = new Set([canonicalPageUrl(request.url)]);
+    const records: CrawlRecord[] = [];
+    let discoveryCapped = false;
+    let totalMarkdownBytes = 0;
+
+    while (queue.length > 0 && records.length < request.limit) {
+      if (Date.now() - startedAt >= this.jobTimeoutMs) {
+        throw new Error("guarded HTTP job exceeded its total execution deadline");
+      }
+      const current = queue.shift()!;
+      try {
+        const fetched = await this.fetchWithRedirects(current.url, request.url, startedAt);
+        const markdown = fetched.markdown;
+        const pageBytes = utf8ByteLength(markdown);
+        if (pageBytes > MAX_MARKDOWN_PAGE_BYTES) throw new Error("Markdown page exceeded byte limit");
+        totalMarkdownBytes += pageBytes;
+        if (totalMarkdownBytes > MAX_MARKDOWN_TOTAL_BYTES) {
+          throw new Error("Markdown collection exceeded byte limit");
+        }
+        records.push({
+          url: current.url,
+          status: "completed",
+          outcome: "success",
+          markdown,
+          metadata: { url: fetched.finalUrl, status: fetched.status },
+        });
+
+        if (current.depth < request.depth) {
+          const links = extractPageLinks(
+            fetched.source,
+            request.url,
+            fetched.finalUrl,
+            fetched.contentType,
+          );
+          for (const url of links) {
+            const canonical = canonicalPageUrl(url);
+            if (discovered.has(canonical)) continue;
+            discovered.add(canonical);
+            if (discovered.size <= request.limit) {
+              queue.push({ url: canonical, depth: current.depth + 1 });
+            } else {
+              discoveryCapped = true;
+            }
+          }
+        }
+      } catch (error) {
+        records.push({
+          url: current.url,
+          status: "errored",
+          outcome: error instanceof Error ? error.message.slice(0, 256) : "fetch failed",
+        });
+      }
+    }
+
+    const total = discoveryCapped
+      ? Math.max(discovered.size, request.limit + 1)
+      : discovered.size;
+    return { records, total, finished: records.length };
+  }
+
+  private async fetchWithRedirects(
+    initialUrl: string,
+    rootUrl: string,
+    startedAt: number,
+  ): Promise<{ finalUrl: string; status: number; markdown: string; source: string; contentType: string }> {
+    let current = initialUrl;
+    const visited = new Set<string>();
+    for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount += 1) {
+      if (!validateScopedUrl(rootUrl, current)) throw new Error("redirect or page URL is outside the approved scope");
+      if (visited.has(current)) throw new Error("redirect loop detected");
+      visited.add(current);
+
+      const target = new URL(current);
+      if (target.protocol !== "https:") throw new Error("only HTTPS acquisition is allowed");
+      const addresses = await this.transport.resolve(target.hostname);
+      if (!Array.isArray(addresses) || addresses.length === 0 ||
+        addresses.some((address) => !isPublicAddress(address))) {
+        throw new Error("DNS returned an unsafe, reserved, or invalid destination address");
+      }
+      const pinnedAddress = addresses[0];
+      const remainingJobMs = this.jobTimeoutMs - (Date.now() - startedAt);
+      if (remainingJobMs <= 0) throw new Error("guarded HTTP job exceeded its total execution deadline");
+      const controller = new AbortController();
+      const deadlineMs = Math.min(PROVIDER_REQUEST_DEADLINE_MS, remainingJobMs);
+      const timer = setTimeout(() => controller.abort(), deadlineMs);
+      let response: GuardedHttpResponse;
+      try {
+        response = await this.transport.request(target, {
+          pinnedAddress,
+          maxBytes: MAX_PROVIDER_RESPONSE_BYTES,
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (controller.signal.aborted) throw new Error("guarded HTTP request deadline exceeded");
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (!sameAddress(response.remoteAddress, pinnedAddress)) {
+        throw new Error("connected peer address did not match the pinned DNS address");
+      }
+      if (!response.tlsAuthorized) throw new Error("TLS certificate or hostname verification failed");
+      if (response.body.byteLength > MAX_PROVIDER_RESPONSE_BYTES) {
+        throw new Error("provider response exceeded byte limit");
+      }
+
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        if (redirectCount === MAX_REDIRECTS) throw new Error("redirect count exceeded limit");
+        const location = response.headers.location;
+        if (!location) throw new Error("redirect response has no location");
+        let next: URL;
+        try {
+          next = new URL(location, target);
+        } catch {
+          throw new Error("redirect location is invalid");
+        }
+        if (!validateScopedUrl(rootUrl, next.href)) {
+          throw new Error("redirect is outside the approved scope");
+        }
+        current = next.href;
+        continue;
+      }
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(`source returned HTTP ${response.status}`);
+      }
+
+      const contentType = response.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+      if (!isNativeMarkdown(contentType) && contentType !== "text/html" && contentType !== "application/xhtml+xml") {
+        throw new Error("source returned an unsupported content type");
+      }
+      if (response.headers["content-encoding"] &&
+        response.headers["content-encoding"].toLowerCase() !== "identity") {
+        throw new Error("compressed HTTP responses are not accepted");
+      }
+      const source = decodeText(response.body);
+      const markdown = isNativeMarkdown(contentType)
+        ? sanitizeFetchedMarkdown(source)
+        : convertHtmlToMarkdown(source);
+      if (utf8ByteLength(markdown) > MAX_MARKDOWN_PAGE_BYTES) {
+        throw new Error("Markdown page exceeded byte limit");
+      }
+      return {
+        finalUrl: canonicalPageUrl(current),
+        status: response.status,
+        markdown,
+        source,
+        contentType,
+      };
+    }
+    throw new Error("redirect count exceeded limit");
+  }
+}
+
+export function isPublicAddress(address: string): boolean {
+  try {
+    const parsed = ipaddr.parse(address);
+    if (parsed.kind() === "ipv6" && parsed.isIPv4MappedAddress()) return false;
+    return parsed.range() === "unicast";
+  } catch {
+    return false;
+  }
+}
+
+function sameAddress(left: string, right: string): boolean {
+  try {
+    return ipaddr.process(left).toString() === ipaddr.process(right).toString();
+  } catch {
+    return false;
+  }
+}
+
+function isSafeRequest(request: CrawlRequest): boolean {
+  if (!request || !Array.isArray(request.formats) || !Array.isArray(request.crawlPurposes) ||
+    !request.options || !Array.isArray(request.options.includePatterns)) return false;
+  if (!validateScopedUrl(request.url, request.url)) return false;
+  const root = new URL(request.url);
+  return Number.isInteger(request.limit) && request.limit >= 1 && request.limit <= MAX_CRAWL_PAGES &&
+    Number.isInteger(request.depth) && request.depth >= 1 && request.depth <= MAX_CRAWL_DEPTH &&
+    request.render === false &&
+    request.formats.length === 1 && request.formats[0] === "markdown" &&
+    request.source === "links" &&
+    request.crawlPurposes.length === 1 && request.crawlPurposes[0] === "search" &&
+    request.contentUse === "reference" &&
+    request.options.includeExternalLinks === false &&
+    request.options.includeSubdomains === false &&
+    request.options.includePatterns.length === 1 &&
+    request.options.includePatterns[0] === `${root.origin}${root.pathname}**`;
+}
+
+class NodePinnedHttpsTransport implements GuardedHttpTransport {
+  async resolve(hostname: string): Promise<readonly string[]> {
+    const addresses = await lookup(hostname, { all: true, verbatim: true });
+    return addresses.map(({ address }) => address);
+  }
+
+  async request(url: URL, options: GuardedHttpRequestOptions): Promise<GuardedHttpResponse> {
+    return new Promise((resolve, reject) => {
+      const agent = new Agent({ keepAlive: false, maxSockets: 1 });
+      const originalHostname = url.hostname;
+      const pinnedAddress = options.pinnedAddress;
+      const family = ipaddr.parse(pinnedAddress).kind() === "ipv4" ? 4 : 6;
+      let connectionCallbackCalled = false;
+
+      agent.createConnection = ((_, callback) => {
+        const socket = tlsConnect({
+          host: pinnedAddress,
+          port: 443,
+          servername: originalHostname,
+          rejectUnauthorized: true,
+          checkServerIdentity: (_hostname, certificate) =>
+            checkServerIdentity(originalHostname, certificate),
+          family,
+        });
+        const failConnection = (error: Error) => {
+          if (connectionCallbackCalled) return;
+          connectionCallbackCalled = true;
+          socket.destroy();
+          callback?.(error);
+        };
+        socket.once("secureConnect", () => {
+          if (!socket.authorized || !sameAddress(socket.remoteAddress ?? "", pinnedAddress)) {
+            failConnection(new Error("TLS connection peer did not match the pinned public IP"));
+            return;
+          }
+          if (connectionCallbackCalled) return;
+          connectionCallbackCalled = true;
+          callback?.(null, socket);
+        });
+        socket.once("error", failConnection);
+        return undefined;
+      }) as typeof agent.createConnection;
+
+      const request = httpsRequest(url, {
+        method: "GET",
+        agent,
+        signal: options.signal,
+        headers: {
+          Accept: "text/markdown, text/html;q=0.9, application/xhtml+xml;q=0.8",
+          "Accept-Encoding": "identity",
+          "User-Agent": "Scribe-Phase1-Feasibility/1.0",
+        },
+        maxHeaderSize: 16 * 1024,
+      }, (response) => {
+        void readResponse(response, options.maxBytes).then(
+          (body) => {
+            const socket = response.socket;
+            resolve({
+              status: response.statusCode ?? 0,
+              headers: headersToRecord(response),
+              body,
+              remoteAddress: socket.remoteAddress ?? "",
+              tlsAuthorized: "authorized" in socket && Boolean(socket.authorized),
+            });
+          },
+          reject,
+        ).finally(() => agent.destroy());
+      });
+      request.once("error", (error) => {
+        agent.destroy();
+        reject(error);
+      });
+      request.end();
+    });
+  }
+}
+
+async function readResponse(response: IncomingMessage, maxBytes: number): Promise<Uint8Array> {
+  const declaredLength = response.headers["content-length"];
+  if (declaredLength && /^\d+$/.test(declaredLength) && Number(declaredLength) > maxBytes) {
+    response.destroy();
+    throw new Error("provider response exceeded byte limit");
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response) {
+    const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+    size += bytes.byteLength;
+    if (size > maxBytes) {
+      response.destroy();
+      throw new Error("provider response exceeded byte limit");
+    }
+    chunks.push(bytes);
+  }
+  const result = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
+}
+
+function headersToRecord(response: IncomingMessage): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(response.headers)) {
+    if (typeof value === "string") result[key] = value;
+    else if (Array.isArray(value)) result[key] = value.join(", ");
+  }
+  return result;
+}
