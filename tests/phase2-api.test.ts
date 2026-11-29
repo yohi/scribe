@@ -1,0 +1,277 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { GitHubDocumentSourceResult } from "../src/phase1/github-document-provider.ts";
+import type {
+  BudgetRepository,
+  JobRepository,
+  Phase2Job,
+  Phase2Snapshot,
+  SnapshotRepository,
+  SourceRecord,
+  SourceRepository,
+} from "../src/phase2/model.ts";
+import { createPhase2Handler } from "../src/phase2/api.ts";
+
+const token = "phase2-service-token-that-is-at-least-32-bytes";
+const owner = "owner@example.com";
+const source: SourceRecord = {
+  sourceId: "source-1",
+  displayName: "Docs",
+  owner: "example",
+  repository: "docs",
+  ref: "main",
+  paths: ["docs/index.md"],
+  maxDocuments: 1,
+  permissionStatus: "pending",
+  rightsStatus: "unknown",
+  configRevision: 1,
+  compatibilityFingerprint: "a".repeat(64),
+  latestSnapshotId: null,
+  createdAt: "2026-11-29T00:00:00.000Z",
+  updatedAt: "2026-11-29T00:00:00.000Z",
+};
+
+function makeHarness(options: { coverage?: "complete" | "partial"; failProvider?: boolean } = {}) {
+  const calls: string[] = [];
+  const sources = new Map([[source.sourceId, { ...source }]]);
+  const jobs = new Map<string, Phase2Job>();
+  const snapshot: Phase2Snapshot = {
+    snapshotId: "snapshot-1",
+    sourceId: source.sourceId,
+    jobId: "job-1",
+    parentSnapshotId: null,
+    commitSha: "b".repeat(40),
+    licenseIdentity: "MIT",
+    coverageStatus: "complete",
+    compatibilityFingerprint: source.compatibilityFingerprint,
+    manifestSha256: "c".repeat(64),
+    objectReceiptSha256: "d".repeat(64),
+    status: "committed",
+    createdAt: source.createdAt,
+  };
+  const sourceRepo = {
+    async registerSource(input: typeof source) {
+      calls.push("register");
+      const row = { ...input, permissionStatus: "pending" as const, rightsStatus: "unknown" as const };
+      sources.set(row.sourceId, row);
+      return row;
+    },
+    async getSource(id: string) { return sources.get(id) ?? null; },
+    async listSources() { return [...sources.values()]; },
+    async updateSource(id: string, update: Partial<typeof source>) {
+      const row = { ...sources.get(id)!, ...update };
+      sources.set(id, row);
+      return row;
+    },
+    async setSourcePermission(id: string, permissionStatus: SourceRecord["permissionStatus"], rightsStatus: SourceRecord["rightsStatus"]) {
+      const row = { ...sources.get(id)!, permissionStatus, rightsStatus };
+      sources.set(id, row);
+      calls.push(`permission:${permissionStatus}:${rightsStatus}`);
+      return row;
+    },
+  } as unknown as SourceRepository;
+  const jobRepo = {
+    async createJob(input: Omit<Phase2Job, "status" | "errorCode" | "createdAt" | "updatedAt">) {
+      calls.push("create-job");
+      const row = { ...input, status: "queued" as const, errorCode: null, createdAt: source.createdAt, updatedAt: source.updatedAt };
+      jobs.set(row.jobId, row);
+      return row;
+    },
+    async getJob(id: string) { return jobs.get(id) ?? null; },
+    async updateJob(id: string, status: Phase2Job["status"], errorCode: string | null = null) {
+      calls.push(`job:${status}`);
+      const row = { ...jobs.get(id)!, status, errorCode };
+      jobs.set(id, row);
+      return row;
+    },
+  } as unknown as JobRepository;
+  const snapshotRepo = {
+    async listSnapshots() { return [snapshot]; },
+    async getSnapshot() { return snapshot; },
+  } as unknown as SnapshotRepository;
+  const budgets = {
+    async reserveBudget(input: { budgetKey: string }) { calls.push(`budget:${input.budgetKey}`); },
+    async commitBudgetReservation() {},
+  } as unknown as BudgetRepository;
+  let providerResult: GitHubDocumentSourceResult = {
+    provider: "github-document",
+    repository: "example/docs",
+    repositoryUrl: "https://github.com/example/docs",
+    commit: "b".repeat(40),
+    sourceIdentity: "identity",
+    license: {
+      path: "LICENSE",
+      sourceUrl: "https://raw.githubusercontent.com/example/docs/commit/LICENSE",
+      content: "MIT License",
+      sourceBytes: new TextEncoder().encode("MIT License"),
+      sha256: "e".repeat(64),
+      gitBlobSha1: "f".repeat(40),
+    },
+    documents: [{
+      path: "docs/index.md",
+      sourceUrl: "https://raw.githubusercontent.com/example/docs/commit/docs/index.md",
+      sourceBytes: new TextEncoder().encode("# Docs"),
+      originalSha256: "e".repeat(64),
+      gitBlobSha1: "f".repeat(40),
+      markdown: "# Docs",
+      convertedSha256: "e".repeat(64),
+    }],
+    failures: options.coverage === "partial" ? [{ path: "docs/index.md", reason: "timeout" }] : [],
+    warnings: [],
+    requestCount: 3,
+    coverage: options.coverage ?? "complete",
+  };
+  const snapshotService = {
+    async commit(jobId: string) {
+      calls.push("snapshot-commit");
+      if (providerResult.coverage !== "complete") throw new Error("partial acquisition cannot be committed");
+      assert.ok(jobId);
+      return snapshot;
+    },
+    async readArtifact() {
+      return {
+        snapshotId: snapshot.snapshotId,
+        bytes: new TextEncoder().encode("# manifest"),
+        sha256: snapshot.manifestSha256,
+        contentType: "application/json",
+        fileName: "manifest.json",
+      };
+    },
+  };
+  const handler = createPhase2Handler({
+    serviceToken: token,
+    ownerIdentity: owner,
+    sources: sourceRepo,
+    jobs: jobRepo,
+    snapshots: snapshotRepo,
+    budgets,
+    snapshotService: snapshotService as never,
+    createProvider: async (_source, reserve) => ({
+      async acquire() {
+        await reserve();
+        calls.push("provider");
+        if (options.failProvider) throw new Error("sensitive upstream host and token");
+        return providerResult;
+      },
+    }),
+    now: () => new Date("2026-11-30T00:00:00.000Z"),
+  });
+  return { handler, calls, sources, jobs, setProviderResult: (value: GitHubDocumentSourceResult) => { providerResult = value; } };
+}
+
+function request(path: string, options: { method?: string; body?: unknown; token?: string; owner?: string; idempotency?: string } = {}) {
+  return new Request(`https://neon.example${path}`, {
+    method: options.method ?? "GET",
+    headers: {
+      ...(options.token === undefined ? {} : { authorization: `Bearer ${options.token}` }),
+      ...(options.owner === undefined ? {} : { "x-scribe-owner-id": options.owner }),
+      ...(options.idempotency === undefined ? {} : { "idempotency-key": options.idempotency }),
+      ...(options.body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+  });
+}
+
+test("service auth precedes parsing and database", async () => {
+  const { handler, calls } = makeHarness();
+  const response = await handler(new Request("https://neon.example/%2f..", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{",
+  }));
+  assert.equal(response.status, 401);
+  assert.deepEqual(calls, []);
+});
+
+test("source CRUD does not grant permission", async () => {
+  const { handler } = makeHarness();
+  const created = await handler(request("/api/v1/sources", {
+    method: "POST",
+    token,
+    owner,
+    body: {
+      displayName: "Docs",
+      owner: "example",
+      repository: "docs",
+      ref: "main",
+      paths: ["docs/index.md"],
+      maxDocuments: 1,
+    },
+  }));
+  assert.equal(created.status, 201);
+  assert.equal((await created.json() as { permissionStatus: string }).permissionStatus, "pending");
+  const listed = await handler(request("/api/v1/sources", { token, owner }));
+  assert.equal(listed.status, 200);
+});
+
+test("manual sync claims one job and reserves before GitHub", async () => {
+  const { handler, calls, sources } = makeHarness();
+  sources.set(source.sourceId, { ...source, permissionStatus: "granted", rightsStatus: "confirmed" });
+  const response = await handler(request(`/api/v1/sources/${source.sourceId}/sync`, {
+    method: "POST",
+    token,
+    owner,
+    idempotency: "request-1",
+  }));
+  assert.equal(response.status, 202);
+  assert.ok(calls.indexOf("budget:global:jobs") < calls.indexOf("provider"));
+  assert.ok(calls.indexOf("budget:global:github_https") < calls.indexOf("provider"));
+});
+
+test("job reports safe failure reason", async () => {
+  const { handler, calls, sources } = makeHarness({ failProvider: true });
+  sources.set(source.sourceId, { ...source, permissionStatus: "granted", rightsStatus: "confirmed" });
+  const response = await handler(request(`/api/v1/sources/${source.sourceId}/sync`, {
+    method: "POST",
+    token,
+    owner,
+    idempotency: "request-1",
+  }));
+  assert.equal(response.status, 502);
+  assert.ok(calls.includes("job:failed"));
+  assert.equal((await response.text()).includes("sensitive upstream"), false);
+});
+
+test("partial run keeps latest", async () => {
+  const { handler, calls, sources } = makeHarness({ coverage: "partial" });
+  sources.set(source.sourceId, { ...source, permissionStatus: "granted", rightsStatus: "confirmed" });
+  const response = await handler(request(`/api/v1/sources/${source.sourceId}/sync`, {
+    method: "POST",
+    token,
+    owner,
+    idempotency: "request-1",
+  }));
+  assert.equal(response.status, 409);
+  assert.ok(calls.includes("job:partial"));
+  assert.equal(calls.includes("snapshot-commit"), false);
+  assert.equal(calls.includes("promote"), false);
+});
+
+test("owner-only artifact routes bind immutable snapshot", async () => {
+  const { handler } = makeHarness();
+  const denied = await handler(request(`/api/v1/snapshots/${"snapshot-1"}/artifacts/manifest`, { token }));
+  assert.equal(denied.status, 403);
+  const allowed = await handler(request(`/api/v1/snapshots/${"snapshot-1"}/artifacts/manifest`, { token, owner }));
+  assert.equal(allowed.status, 200);
+  assert.equal(allowed.headers.get("cache-control"), "private, no-store");
+  assert.equal(allowed.headers.get("content-disposition"), 'attachment; filename="manifest.json"');
+});
+
+test("request body and path are bounded", async () => {
+  const { handler, calls } = makeHarness();
+  const oversized = new Request("https://neon.example/api/v1/sources", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "x-scribe-owner-id": owner,
+      "content-type": "application/json",
+      "content-length": "70000",
+    },
+    body: JSON.stringify({ value: "x".repeat(65_000) }),
+  });
+  const tooLarge = await handler(oversized);
+  assert.equal(tooLarge.status, 413);
+  const invalidPath = await handler(request("/api/v1/sources/%2f..", { token, owner }));
+  assert.equal(invalidPath.status, 404);
+  assert.deepEqual(calls, []);
+});

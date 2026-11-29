@@ -1,5 +1,6 @@
 phase1-artifacts/
 /node_modules/
+/.cloudflare/
 .env
 .env.*
 !.env.example

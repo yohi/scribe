@@ -256,3 +256,116 @@ import Widget from "./widget"
   assert.ok(result.warnings.some((warning) => /MDX.*retained.*inert/i.test(warning)));
   assert.equal(result.documents[0]?.convertedSha256, result.documents[0]?.originalSha256);
 });
+
+function makeParameterizedProvider(source: {
+  owner?: string;
+  repository?: string;
+  ref?: string;
+  paths?: string[];
+  maxDocuments?: number;
+} = {}) {
+  const requests: string[] = [];
+  const reservations: string[] = [];
+  const resolvedCommit = "0123456789abcdef0123456789abcdef01234567";
+  const transport: GitHubDocumentTransport = {
+    async resolve(hostname) {
+      assert.ok(hostname === "api.github.com" || hostname === GITHUB_RAW_HOST);
+      return ["93.184.216.34"];
+    },
+    async request(url) {
+      requests.push(url.href);
+      const body = url.hostname === "api.github.com"
+        ? JSON.stringify({ sha: resolvedCommit })
+        : url.pathname.endsWith("/LICENSE")
+          ? "MIT License\nCopyright 2026 Example\n"
+          : `# ${url.pathname}\n\n<Widget>inert</Widget>\n`;
+      return {
+        status: 200,
+        headers: {
+          "content-type": url.hostname === "api.github.com" ? "application/json" : "text/plain; charset=utf-8",
+        },
+        body: new TextEncoder().encode(body),
+        remoteAddress: "93.184.216.34",
+        tlsAuthorized: true,
+      };
+    },
+  };
+  return {
+    requests,
+    reservations,
+    resolvedCommit,
+    provider: createGitHubDocumentProvider({
+      transport,
+      reserveHttpsRequest: async () => { reservations.push("reserved"); },
+      source: {
+        owner: source.owner ?? "example",
+        repository: source.repository ?? "docs",
+        ref: source.ref ?? "main",
+        paths: source.paths ?? ["docs/index.md"],
+        maxDocuments: source.maxDocuments ?? 5,
+      },
+    }),
+  };
+}
+
+test("provider resolves only bounded GitHub refs", async () => {
+  const { provider, requests, reservations, resolvedCommit } = makeParameterizedProvider({
+    ref: "release/v2",
+    paths: ["docs/index.md", "docs/guide.md"],
+    maxDocuments: 2,
+  });
+  const result = await provider.acquire();
+
+  assert.equal(requests[0], "https://api.github.com/repos/example/docs/commits/release%2Fv2");
+  assert.equal(result.commit, resolvedCommit);
+  assert.equal(result.documents.length, 2);
+  assert.equal(result.coverage, "complete");
+  assert.equal(reservations.length, 4);
+});
+
+test("provider pins fetched files to resolved commit", async () => {
+  const { provider, requests, resolvedCommit } = makeParameterizedProvider();
+  const result = await provider.acquire();
+
+  assert.equal(
+    requests[1],
+    `https://${GITHUB_RAW_HOST}/example/docs/${resolvedCommit}/LICENSE`,
+  );
+  assert.equal(
+    requests[2],
+    `https://${GITHUB_RAW_HOST}/example/docs/${resolvedCommit}/docs/index.md`,
+  );
+  assert.match(result.sourceIdentity, new RegExp(`${resolvedCommit}.*docs/index\\.md`));
+});
+
+test("provider rejects unsafe path and ref before reservation", async () => {
+  for (const input of [
+    { ref: "../main" },
+    { paths: ["docs/../private.md"] },
+    { paths: ["/etc/passwd"] },
+    { owner: "example/other" },
+  ]) {
+    const { provider, requests, reservations } = makeParameterizedProvider(input);
+    await assert.rejects(provider.acquire());
+    assert.deepEqual(requests, []);
+    assert.deepEqual(reservations, []);
+  }
+});
+
+test("provider requires an identified license before documents", async () => {
+  const { provider } = makeParameterizedProvider();
+  const result = await provider.acquire();
+
+  assert.equal(result.license.path, "LICENSE");
+  assert.match(result.license.sha256, /^[a-f0-9]{64}$/);
+  assert.match(result.license.gitBlobSha1, /^[a-f0-9]{40}$/);
+  assert.ok(result.license.content.includes("MIT License"));
+});
+
+test("parameterized provider treats MDX as inert text", async () => {
+  const { provider } = makeParameterizedProvider();
+  const result = await provider.acquire();
+
+  assert.ok(result.documents[0]?.markdown.includes("<Widget>inert</Widget>"));
+  assert.ok(result.warnings.some((warning) => /MDX.*inert/i.test(warning)));
+});

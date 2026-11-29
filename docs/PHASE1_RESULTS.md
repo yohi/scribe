@@ -2,6 +2,48 @@
 
 **Result: LIMITED (offline fixture path only).** This is a feasibility harness, not the Personal MVP. No live crawl, Cloudflare deployment, R2 write, or browser download was performed.
 
+## Phase 2 implementation verification (offline only)
+
+This is a separate evidence record from the Phase 1 result above. The Phase 2
+branch was based on `e87d42aa8d9b62aec1aa3737f832fe926275d0ec`; the preserved
+Phase 1 evidence HEAD was `173d75266babf14c94839519b23562eb6bbd8aa2`. The HEAD
+difference is recorded, not reconciled by rerunning or editing Phase 1 evidence.
+
+Phase 2 code now includes an Access JWT-verifying Cloudflare Worker and private
+same-origin UI/API proxy, a service-authenticated Neon Function API, additive
+PostgreSQL repository/schema, bounded GitHub repository/ref/path acquisition,
+budget reservations, immutable object receipts, compatible complete-snapshot
+promotion, and owner-only document/combined/manifest/ZIP routes. `npm test`
+exercises the local contracts, including a full fake Worker → Neon handler →
+SQL/Object Storage/GitHub fixture flow (148 tests in the recorded run). `cf build`
+produces a Worker bundle with no client assets. These are local implementation
+checks only.
+
+Not performed: Cloudflare or Neon deployment, Access application/policy changes,
+database schema application, bucket/resource creation, secret issuance or
+registration, live GitHub acquisition, browser download, account usage/quota
+inspection, or any scheduled run. The schema is preparatory; no Cron or
+automatic scheduler exists. Real Neon Node.js 24, Worker/Access behavior,
+database transaction semantics, network/TLS behavior, actual quotas/costs, and
+browser delivery remain **NOT_VERIFIED**. No paid fallback is configured.
+
+Current code bounds: at most 5 documents per source; 7 GitHub HTTPS requests per
+job ceiling (one commit lookup, one license, and up to five documents); global
+reservations of 2 jobs, 20 GitHub HTTPS requests, 10 object PUTs, and 40 object
+GETs. These budgets are prepared in the unapplied Phase 2 schema; the additional
+`global:db_rows` seed is not currently consumed by repository code.
+Artifact generation inherits the Phase 1 byte/ZIP limits. These are
+application-level proposed ceilings, not account plan allowances, measured
+costs, or guarantees that a workload fits a free tier.
+
+Required Owner checkpoint before any live operation: name the exact Cloudflare
+Worker/Access target, Neon branch/function/database/schema and private bucket;
+review the specific proposed binding/secrets and change set; confirm current
+plan/quotas and worst-case usage; authorize the bounded GitHub source and one
+manual run; define a stop condition and rollback/preservation actions. Until
+then, do not deploy, apply schema, create resources, issue/register secrets, or
+perform live acquisition.
+
 ## Reproduce offline
 
 Requirements: Node.js with built-in TypeScript stripping (`node --experimental-strip-types`; exercised with Node 26.10.0). No npm package install is required.
