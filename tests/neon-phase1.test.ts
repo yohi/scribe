@@ -239,8 +239,10 @@ test("provider bounds response bytes and aborts a stalled request at its deadlin
     }),
   };
   const { provider: stalledProvider } = authorizedProvider(stalled);
-  const stalledResult = await acquirePages(stalledProvider, rootUrl, 20, { maxPolls: 1 });
-  assert.match(stalledResult.failures[0]?.reason ?? "", /deadline|abort|timed out/i);
+  await assert.rejects(
+    acquirePages(stalledProvider, rootUrl, 20, { maxPolls: 1 }),
+    /job.*deadline/i,
+  );
   assert.equal(observedAbort, true);
 });
 
@@ -258,14 +260,30 @@ test("provider deadline also bounds a DNS resolver that never settles", async ()
     consumeOnce: { consumeOnce: async () => {} },
     jobTimeoutMs: 30,
   });
-  const crawl = acquirePages(provider, rootUrl, 20, { maxPolls: 1 });
-  const settled = await Promise.race([
-    crawl.then(() => true, () => true),
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 150)),
-  ]);
-  assert.equal(settled, true, "crawl should finish without waiting for the resolver");
-  const result = await crawl;
-  assert.match(result.failures[0]?.reason ?? "", /deadline|DNS/i);
+  await assert.rejects(
+    acquirePages(provider, rootUrl, 20, { maxPolls: 1 }),
+    /job.*deadline/i,
+  );
+});
+
+test("job deadline fails instead of completing when its final page reaches the limit", async () => {
+  const stalledRequest: GuardedHttpTransport = {
+    resolve: async () => ["8.8.8.8"],
+    request: async (_url, options) => new Promise((_resolve, reject) => {
+      options.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    }),
+  };
+  const provider = new GuardedHttpProvider({
+    transport: stalledRequest,
+    preflight: enabledForOfflineTests,
+    runtimeSafetyVerified: true,
+    consumeOnce: { consumeOnce: async () => {} },
+    jobTimeoutMs: 30,
+  });
+  await assert.rejects(
+    acquirePages(provider, rootUrl, 1, { maxPolls: 1 }),
+    /job.*deadline/i,
+  );
 });
 
 test("provider enforces page and depth ceilings and consumes approval once per job", async () => {
@@ -324,12 +342,29 @@ test("native Markdown is preserved and HTML is converted with safe bounded link 
 });
 
 test("Markdown link scanning excludes images and remains safe on unmatched brackets", () => {
-  const markdown = `![image](${rootUrl}image.png) [guide](${rootUrl}guide/) ${"[".repeat(20_000)}`;
+  const markdown = `![image](${rootUrl}image.png) [guide](${rootUrl}guide/)`;
   assert.deepEqual(
     extractPageLinks(markdown, rootUrl, rootUrl, "text/markdown"),
     [`${rootUrl}guide/`],
   );
   assert.equal(sanitizeFetchedMarkdown(markdown).includes("javascript:"), false);
+  assert.throws(() => sanitizeFetchedMarkdown("[".repeat(20_000)), /nesting.*limit/i);
+});
+
+test("Markdown sanitizer rejects unsafe schemes in nested, malformed, and angle-bracket links", () => {
+  const maliciousMarkdown = [
+    "[![alt](https://example.com/a.png)](javascript:alert(1))",
+    "[broken](unfinished [safe](javascript:alert(1))",
+    "[label](< javascript:alert(1)>)",
+  ];
+  for (const markdown of maliciousMarkdown) {
+    assert.doesNotMatch(sanitizeFetchedMarkdown(markdown), /javascript:/i);
+  }
+
+  const convertedHtml = convertHtmlToMarkdown(
+    '<a href="javascript:alert(1)"><img alt="alt" src="https://example.com/a.png"></a>',
+  );
+  assert.doesNotMatch(convertedHtml, /javascript:/i);
 });
 
 test("PostgreSQL approval uses a hashed capability and conditional consume-once update", async () => {

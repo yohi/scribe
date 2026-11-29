@@ -64,6 +64,13 @@ interface CompletedJob {
   finished: number;
 }
 
+class CrawlJobDeadlineError extends Error {
+  constructor() {
+    super("guarded HTTP job exceeded its total execution deadline");
+    this.name = "CrawlJobDeadlineError";
+  }
+}
+
 export class GuardedHttpProvider implements CrawlProvider {
   readonly name = "guarded-http";
   private readonly transport: GuardedHttpTransport;
@@ -148,12 +155,11 @@ export class GuardedHttpProvider implements CrawlProvider {
     let totalMarkdownBytes = 0;
 
     while (queue.length > 0 && records.length < request.limit) {
-      if (Date.now() - startedAt >= this.jobTimeoutMs) {
-        throw new Error("guarded HTTP job exceeded its total execution deadline");
-      }
+      assertJobDeadline(startedAt, this.jobTimeoutMs);
       const current = queue.shift()!;
       try {
         const fetched = await this.fetchWithRedirects(current.url, request.url, startedAt);
+        assertJobDeadline(startedAt, this.jobTimeoutMs);
         const markdown = fetched.markdown;
         const pageBytes = utf8ByteLength(markdown);
         if (pageBytes > MAX_MARKDOWN_PAGE_BYTES) throw new Error("Markdown page exceeded byte limit");
@@ -170,6 +176,7 @@ export class GuardedHttpProvider implements CrawlProvider {
             fetched.contentType,
           );
         }
+        assertJobDeadline(startedAt, this.jobTimeoutMs);
         totalMarkdownBytes += pageBytes;
         records.push({
           url: current.url,
@@ -191,6 +198,7 @@ export class GuardedHttpProvider implements CrawlProvider {
           }
         }
       } catch (error) {
+        if (error instanceof CrawlJobDeadlineError) throw error;
         records.push({
           url: current.url,
           status: "errored",
@@ -199,6 +207,7 @@ export class GuardedHttpProvider implements CrawlProvider {
       }
     }
 
+    assertJobDeadline(startedAt, this.jobTimeoutMs);
     const total = discoveryCapped
       ? Math.max(discovered.size, request.limit + 1)
       : discovered.size;
@@ -220,9 +229,10 @@ export class GuardedHttpProvider implements CrawlProvider {
       const target = new URL(current);
       if (target.protocol !== "https:") throw new Error("only HTTPS acquisition is allowed");
       const remainingJobMs = this.jobTimeoutMs - (Date.now() - startedAt);
-      if (remainingJobMs <= 0) throw new Error("guarded HTTP job exceeded its total execution deadline");
+      if (remainingJobMs <= 0) throw new CrawlJobDeadlineError();
       const controller = new AbortController();
       const deadlineMs = Math.min(PROVIDER_REQUEST_DEADLINE_MS, remainingJobMs);
+      const jobDeadlineControlsRequest = remainingJobMs <= PROVIDER_REQUEST_DEADLINE_MS;
       const timer = setTimeout(() => controller.abort(), deadlineMs);
       let pinnedAddress: string;
       let response: GuardedHttpResponse;
@@ -246,6 +256,7 @@ export class GuardedHttpProvider implements CrawlProvider {
         );
       } catch (error) {
         if (controller.signal.aborted) {
+          if (jobDeadlineControlsRequest) throw new CrawlJobDeadlineError();
           throw new Error("guarded HTTP request deadline exceeded during DNS resolution or request");
         }
         throw error;
@@ -309,6 +320,10 @@ export class GuardedHttpProvider implements CrawlProvider {
     }
     throw new Error("redirect count exceeded limit");
   }
+}
+
+function assertJobDeadline(startedAt: number, timeoutMs: number): void {
+  if (Date.now() - startedAt >= timeoutMs) throw new CrawlJobDeadlineError();
 }
 
 export function isPublicAddress(address: string): boolean {
