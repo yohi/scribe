@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { randomUUID } from "node:crypto";
 import type { SqlExecutor } from "../phase1/postgres-adapters.ts";
+import { validateGitHubSource } from "../phase1/github-document-provider.ts";
 import type {
   BudgetRepository,
   BudgetReservation,
@@ -498,17 +499,17 @@ function validateSource(input: NewPhase2Source | (UpdatePhase2Source & { sourceI
   if (typeof input.displayName !== "string" || !input.displayName.trim() || input.displayName.length > 128 ||
     !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(input.owner) ||
     !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(input.repository) ||
-    typeof input.ref !== "string" || !input.ref.trim() || input.ref.length > 255 ||
-    input.ref.startsWith("/") || input.ref.endsWith("/") || input.ref.includes("..") ||
-    !Array.isArray(input.paths) || input.paths.length < 1 || input.paths.length > 5 ||
-    new Set(input.paths).size !== input.paths.length ||
-    input.paths.some((path) => typeof path !== "string" || !path || path.length > 512 ||
-      path.startsWith("/") || path.split("/").some((segment) => !segment || segment === "." || segment === "..") ||
-      /[\\?#%\x00-\x1f\x7f]/.test(path)) ||
-    !Number.isSafeInteger(input.maxDocuments) || input.maxDocuments < input.paths.length ||
-    input.maxDocuments > 5) {
+    typeof input.ref !== "string" || !Array.isArray(input.paths) ||
+    !Number.isSafeInteger(input.maxDocuments)) {
     throw new Error("source configuration is invalid");
   }
+  validateGitHubSource({
+    owner: input.owner,
+    repository: input.repository,
+    ref: input.ref,
+    paths: input.paths,
+    maxDocuments: input.maxDocuments,
+  });
 }
 
 function validateExpectedSourceVersion(revision: number, fingerprint: string): void {

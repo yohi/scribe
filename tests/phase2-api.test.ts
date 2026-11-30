@@ -261,6 +261,40 @@ test("manual sync claims one job and reserves before GitHub", async () => {
   assert.ok(calls.indexOf("budget:global:github_https") < calls.indexOf("provider"));
 });
 
+test("manual sync rejects a persisted invalid GitHub source before claiming a budgeted job", async () => {
+  for (const invalid of [
+    { ref: "feature//branch" },
+    { ref: "feature@{1}" },
+    { ref: "feature branch" },
+    { ref: "feature~1" },
+    { ref: "feature^1" },
+    { ref: "feature:topic" },
+    { ref: "feature?query" },
+    { ref: "feature*glob" },
+    { paths: ["LICENSE"] },
+  ]) {
+    const { handler, calls, sources } = makeHarness();
+    sources.set(source.sourceId, {
+      ...source,
+      ...invalid,
+      permissionStatus: "granted",
+      rightsStatus: "confirmed",
+    });
+
+    const response = await handler(request(`/api/v1/sources/${source.sourceId}/sync`, {
+      method: "POST",
+      token,
+      owner,
+      idempotency: "invalid-source-config",
+    }));
+
+    assert.equal(response.status, 400);
+    assert.equal(calls.includes("budget:global:jobs"), false);
+    assert.equal(calls.includes("create-job"), false);
+    assert.equal(calls.includes("provider"), false);
+  }
+});
+
 test("parallel and sequential same-key sync retries reuse one job without new budget or acquisition", async () => {
   const { handler, calls, sources } = makeHarness();
   sources.set(source.sourceId, { ...source, permissionStatus: "granted", rightsStatus: "confirmed" });

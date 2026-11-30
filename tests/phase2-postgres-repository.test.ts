@@ -55,6 +55,32 @@ test("source permission is explicit", async () => {
   assert.match(calls[0]!.sql, /rights_status[\s\S]*'unknown'/);
 });
 
+test("source registration and updates reject Git refs and paths unsupported by the provider", async () => {
+  for (const invalid of [
+    { ref: "feature//branch" },
+    { ref: "feature@{1}" },
+    { ref: "feature branch" },
+    { ref: "feature~1" },
+    { ref: "feature^1" },
+    { ref: "feature:topic" },
+    { ref: "feature?query" },
+    { ref: "feature*glob" },
+    { paths: ["LICENSE"] },
+  ]) {
+    const { db, calls } = makeDb();
+    const repository = new Phase2PostgresRepository(db);
+    const invalidSource = { ...source, ...invalid };
+
+    await assert.rejects(repository.registerSource(invalidSource));
+    await assert.rejects(repository.updateSource("source-1", {
+      ...invalidSource,
+      expectedConfigRevision: 1,
+      expectedCompatibilityFingerprint: "a".repeat(64),
+    }));
+    assert.deepEqual(calls, []);
+  }
+});
+
 test("source update invalidates approval only when acquisition fingerprint changes and is revision-bound", async () => {
   const { db, calls } = makeDb([{
     source_id: "source-1",

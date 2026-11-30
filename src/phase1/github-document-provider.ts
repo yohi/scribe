@@ -309,7 +309,7 @@ async function acquireParameterizedGitHubSource(
 
 const MAX_GITHUB_API_RESPONSE_BYTES = 16 * 1024;
 
-function validateGitHubSource(source: GitHubSourceDescriptor): void {
+export function validateGitHubSource(source: GitHubSourceDescriptor): void {
   const slug = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
   if (!slug.test(source.owner) || !slug.test(source.repository)) {
     throw new Error("GitHub owner or repository is invalid");

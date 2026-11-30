@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { GitHubDocumentSourceResult } from "../phase1/github-document-provider.ts";
+import {
+  validateGitHubSource,
+  type GitHubDocumentSourceResult,
+} from "../phase1/github-document-provider.ts";
 import {
   SnapshotPublicationStateUnknownError,
   type ArtifactFormat,
@@ -171,6 +174,7 @@ async function runManualSync(
   if (source.permissionStatus !== "granted" || source.rightsStatus !== "confirmed") {
     return jsonError("Source is not authorized for acquisition", 403);
   }
+  validateGitHubSource(source);
   const idempotencyKey = request.headers.get("idempotency-key");
   if (!idempotencyKey || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(idempotencyKey)) {
     return jsonError("An idempotency key is required", 400);
