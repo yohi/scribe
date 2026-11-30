@@ -19,3 +19,28 @@ Accessibility is not redistribution permission. Private by default, record sourc
 Immutable object keys and manifest hash verification before pointer promotion; authorization checked on every route. No partial/failed snapshot promoted; previous good snapshot remains. Retention avoids deleting references, use grace and protected pins. Backup/restore strategy and security tests required before production reliance. No claim of completed threat testing.
 
 Reference: [Cloudflare Browser Run](https://developers.cloudflare.com/browser-run/quick-actions/crawl-endpoint/), [Workers limits](https://developers.cloudflare.com/workers/platform/limits/), [Workflows pricing](https://developers.cloudflare.com/workflows/reference/pricing/), [R2 pricing](https://developers.cloudflare.com/r2/pricing/).
+
+## Phase 2 Personal offline security boundary
+
+The implemented Worker validates the Access assertion before UI/API responses
+and allowlists API methods and paths. It pins proxy destinations to the
+configured HTTPS Neon hostname; no request-supplied URL is used. The Worker
+removes browser cookies and authorization/identity headers, injects a separate
+service token and the fixed Owner identity, and returns private no-store
+responses without `Set-Cookie`. Access JWT verification keys are fetched from
+the configured Cloudflare Access issuer with a bounded in-memory JWKS cache.
+
+The Neon Function validates the service bearer credential and exact configured
+Owner identity before body parsing or database access. Browser preview does not
+interpret Markdown; it assigns content to `textContent` inside `<pre>`. The app
+uses same-origin scripts and API calls, restrictive CSP, `nosniff`, and no
+remote resources. Permission and rights are separate from registration, and
+latest promotion requires a complete compatible snapshot and a committed
+hash-verified receipt.
+
+These are code-level and fixture-test claims only. Neither Cloudflare Access
+routing nor the Worker, Neon Function, database schema, Object Storage, runtime
+network behavior, secret bindings, alternate-origin resistance, browser
+download, or account-level quotas have been deployed or verified. Do not treat
+offline tests or `cf build` as a live security assessment. All cloud changes and
+live acquisition remain blocked pending explicit Owner approval.

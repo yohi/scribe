@@ -1,5 +1,19 @@
 # Requirements (initial design proposal)
 
+## Implementation status (2026-11-30)
+
+The repository now contains an offline-tested Personal flow for explicitly
+registered GitHub repositories: owner-authenticated source management,
+separate permission/rights confirmation, manually triggered bounded acquisition,
+immutable private snapshots, and document/combined/manifest/ZIP routes. This is
+implementation evidence only. No Cloudflare Worker or Neon Function has been
+deployed, no database schema has been applied, and no live acquisition or
+browser download has been performed. The wider HTTP(S) crawler, daily scheduler,
+incremental reconciliation, freshness guarantees, and public library described
+below remain planned. Acceptance criteria are not met merely by passing
+fixtures; see [Phase 1 results](PHASE1_RESULTS.md) for the exact offline/live
+boundary and required Owner checkpoint.
+
 ## Purpose
 Replace the useful acquisition portion of Cursor @Docs with an independent, continuously refreshed document library. Scribe preserves source material rather than generating semantic knowledge or agent instructions.
 
@@ -32,3 +46,6 @@ Owner: authenticated single-user management in MVP. Consumer: authorized read/do
 | AC08 | Snapshot ID and exact exported bytes remain stable across later sync; external consumers can read manifest without installing other projects. |
 
 No release claim until applicable acceptance is evidenced; no requirement to build every optional adapter. Open decisions: exact budget and retention defaults, provider scope guarantees, ZIP execution strategy, public rights policy, adapter API compatibility. See roadmap.
+
+Current Phase 2 fixture coverage does not satisfy AC01–AC08 as operational
+acceptance: it verifies local contracts and synthetic GitHub responses only.

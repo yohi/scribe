@@ -2,6 +2,86 @@
 
 **Result: LIMITED (offline fixture path only).** This is a feasibility harness, not the Personal MVP. No live crawl, Cloudflare deployment, R2 write, or browser download was performed.
 
+## Phase 2 implementation verification (offline only)
+
+This is a separate evidence record from the Phase 1 result above. The Phase 2
+branch was based on `e87d42aa8d9b62aec1aa3737f832fe926275d0ec`; the preserved
+Phase 1 evidence HEAD was `173d75266babf14c94839519b23562eb6bbd8aa2`. The HEAD
+difference is recorded, not reconciled by rerunning or editing Phase 1 evidence.
+
+Phase 2 code now includes an Access JWT-verifying Cloudflare Worker and private
+same-origin UI/API proxy, a service-authenticated Neon Function API, additive
+PostgreSQL repository/schema, bounded GitHub repository/ref/path acquisition,
+budget reservations, immutable object receipts, compatible complete-snapshot
+promotion, and owner-only document/combined/manifest/ZIP routes. `npm test`
+exercises the local contracts, including a fake Worker → Neon handler →
+SQL/Object Storage/GitHub fixture flow (162 tests in the remediation run). `cf
+build` produces a Worker bundle with no client assets. These are local
+implementation checks only.
+
+### PR #10 review remediation (offline only; reviewed HEAD `64754c4d`)
+
+- **F-001:** acquisition fingerprint changes now reset permission to `pending`
+  and rights to `unknown` atomically; display-name-only changes preserve them.
+  Source edits and permission confirmations are bound to the expected revision
+  and fingerprint. Job claims and each HTTPS-budget reservation recheck the
+  durable permission/version.
+- **F-002:** each immutable snapshot stores only `bundle.zip` and `receipt.json`.
+  Both PUTs and their read-back GETs are reserved before the first write.
+  Individual document, combined Markdown, manifest, and ZIP responses are served
+  from the stored ZIP only after receipt, archive bounds/paths/CRC, entry
+  checksums, manifest and document identities validate. The five-document,
+  two-snapshot offline flow used 2 jobs, 14 GitHub HTTPS requests, 4 Object PUTs,
+  and 22 Object GETs; all remained within the existing 2/20/10/40 limits.
+- **F-003:** staging remains outside a database transaction while Object Storage
+  is written. A single guarded PostgreSQL statement then commits the snapshot,
+  marks its job complete, and advances latest together, checking source version,
+  permission, receipt, coverage and expected parent. An ambiguous result is
+  reconciled from durable rows; if those rows cannot be read, the result is
+  reported as unknown.
+- **F-004:** a single database statement claims a job and reserves the job
+  budget. The deterministic source/idempotency reservation prevents same-key
+  concurrent or sequential retries from charging budget again or starting
+  acquisition; reuse against a different revision/fingerprint conflicts.
+- **F-005:** the parameterized provider identifies only explicitly supported
+  license forms before fetching documents and stops on conflicting SPDX/
+  frontmatter declarations or explicit third-party/copyright notices. License
+  identification does not itself grant legal permission; Owner rights
+  confirmation remains a separate required state. The fixed Phase 1 MIT
+  verification path remains unchanged.
+
+Verification for this remediation used Node.js **26.10.0**: 162/162 tests,
+`npx cf build`, `npm audit --omit=dev` (0 vulnerabilities), and
+`git diff --check` passed. Node.js 24 was not available in the environment.
+The integration fixture uses in-memory SQL/Object Storage doubles: PostgreSQL
+transaction/locking behavior, real concurrent database execution, Neon Node.js
+24, live GitHub, and actual account budgets remain **NOT_VERIFIED**.
+
+Not performed: Cloudflare or Neon deployment, Access application/policy changes,
+database schema application, bucket/resource creation, secret issuance or
+registration, live GitHub acquisition, browser download, account usage/quota
+inspection, or any scheduled run. The schema is preparatory; no Cron or
+automatic scheduler exists. Real Neon Node.js 24, Worker/Access behavior,
+database transaction semantics, network/TLS behavior, actual quotas/costs, and
+browser delivery remain **NOT_VERIFIED**. No paid fallback is configured.
+
+Current code bounds: at most 5 documents per source; 7 GitHub HTTPS requests per
+job ceiling (one commit lookup, one license, and up to five documents); global
+reservations of 2 jobs, 20 GitHub HTTPS requests, 10 object PUTs, and 40 object
+GETs. These budgets are prepared in the unapplied Phase 2 schema; the additional
+`global:db_rows` seed is not currently consumed by repository code.
+Artifact generation inherits the Phase 1 byte/ZIP limits. These are
+application-level proposed ceilings, not account plan allowances, measured
+costs, or guarantees that a workload fits a free tier.
+
+Required Owner checkpoint before any live operation: name the exact Cloudflare
+Worker/Access target, Neon branch/function/database/schema and private bucket;
+review the specific proposed binding/secrets and change set; confirm current
+plan/quotas and worst-case usage; authorize the bounded GitHub source and one
+manual run; define a stop condition and rollback/preservation actions. Until
+then, do not deploy, apply schema, create resources, issue/register secrets, or
+perform live acquisition.
+
 ## Reproduce offline
 
 Requirements: Node.js with built-in TypeScript stripping (`node --experimental-strip-types`; exercised with Node 26.10.0). No npm package install is required.

@@ -57,3 +57,28 @@ This direction supersedes the initial Cloudflare-first acquisition/storage propo
 The limited offline implementation adds DNS/public-unicast validation, pinned TLS connections with hostname and peer checks, redirect revalidation, no proxy-based transport, bounded HTML/native-Markdown handling, persistent adapter interfaces, and a disabled-by-default Function handler. Existing Phase 1 ceilings remain 20 pages, depth 2, 256 KiB/page, 2 MiB Markdown total, 8 MiB bundle entries, and 20 MiB ZIP expansion; this HTTP provider is sequential (concurrency 1). No deployment, database schema application, bucket creation, object write, secret registration, trigger, live fetch, or billing change is included. The schema file is preparatory only. If a worker crashes with a queued/running row, an owner must verify that the worker is no longer active before invoking the repository's explicit stale-job recovery; no automatic recovery trigger or scheduler is configured.
 
 Node unit tests do not establish Neon-host runtime behavior. Live acquisition remains disabled until the deployed runtime’s DNS, socket pinning, TLS, peer-address, redirect, proxy, authentication, time, and resource behavior is separately demonstrated and approved. Free allowances and account quotas remain unverified; no paid fallback or upgrade is allowed.
+
+## Phase 2 Personal implementation (offline-tested, not deployed)
+
+The current edge Worker validates the Cloudflare Access JWT (RS256 signature,
+issuer, audience, expiry/not-before, and configured Owner email) before serving
+the private UI or proxying an allowlisted `/api/v1` route. It injects a distinct
+Neon service bearer token and the configured Owner identity; browser-supplied
+authorization, identity, cookies, and arbitrary upstream URLs are not forwarded.
+All private responses use `private, no-store`. The Worker bundle is built without
+public client assets.
+
+The Neon Function uses PostgreSQL source, job, snapshot, budget, and object
+receipt repositories with private Object Storage. Its routes are independently
+service-authenticated and Owner-bound. Registration does not grant permission;
+manual acquisition requires explicit permission and confirmed rights. Latest
+promotion requires complete coverage, a compatible source fingerprint, and
+verified committed object receipts. The owner UI serves Markdown only as
+escaped text in a `<pre>`.
+
+`cloudflare.config.ts` declares required secrets without values; the additive
+Phase 2 SQL in `src/phase1/postgres-schema.sql` is preparatory only. No Worker,
+Access policy, Neon Function, schema, bucket, secret, or account resource has
+been created or changed. The local `cf build` and mock-backed tests are not
+runtime or account evidence. Current fixed bounds are documented in the
+implementation record; no scheduler or arbitrary web fetch route exists.

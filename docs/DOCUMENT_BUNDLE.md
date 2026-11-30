@@ -1,5 +1,20 @@
 # Document Bundle v1 (proposed, not frozen)
 
+## Current Phase 2 fixture format (not a frozen v1 implementation)
+
+The offline Personal implementation emits immutable snapshot ZIPs containing
+`manifest.json`, `SHA256SUMS`, `README.md`, `LICENSE`, `combined.md`, and
+`documents/<id>.md`. It does not emit the proposed `changes.json` or optional
+`llms.txt` files. The document ID is SHA-256 of the exact pinned GitHub source
+URL; the document content digest is recorded separately. The ZIP's stored
+`receipt.json` is kept privately beside the ZIP, not inside it, and authenticates
+the exact bytes of every stored artifact. The manifest hash and object-receipt
+hash are recorded in the committed snapshot row.
+
+This shape is covered by offline fixtures and remains subject to schema
+versioning/compatibility review. It is not evidence of a deployed download,
+external-consumer compatibility, or operational retention.
+
 ## Layout
 ```text
 manifest.json
