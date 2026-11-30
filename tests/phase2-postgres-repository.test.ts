@@ -203,10 +203,74 @@ test("idempotent job claim reserves job budget and records identity in one SQL s
   assert.match(calls[0]!.sql, /global:jobs/i);
   assert.match(calls[0]!.sql, /budget\.reserved_count\s*\+\s*budget\.committed_count\s*\+\s*1\s*<=\s*budget\.limit_count/i);
   assert.match(calls[0]!.sql, /ON CONFLICT\s*\(reservation_id\)\s*DO NOTHING/i);
+  assert.match(calls[0]!.sql, /ON CONFLICT\s*\(source_id, idempotency_key\)\s*DO NOTHING/i);
+  assert.match(
+    calls[0]!.sql,
+    /reserved_count\s*\+\s*budget\.committed_count\s*\+\s*1\s*<=\s*budget\.limit_count\s+AND\s+NOT EXISTS\s*\([\s\S]*status IN \('queued', 'running'\)/i,
+  );
   assert.match(calls[0]!.sql, /permission_status\s*=\s*'granted'/i);
   assert.match(calls[0]!.sql, /rights_status\s*=\s*'confirmed'/i);
   assert.match(calls[0]!.sql, /config_revision\s*=\s*\$4/i);
   assert.match(calls[0]!.sql, /compatibility_fingerprint\s*=\s*\$5/i);
+  assert.match(
+    calls[0]!.sql,
+    /source\.compatibility_fingerprint\s*=\s*\$5\s+AND\s+NOT EXISTS\s*\([\s\S]*status IN \('queued', 'running'\)/i,
+  );
+});
+
+test("job claim returns conflict for a different key while the source has an active job", async () => {
+  const activeJob = {
+    job_id: "job-active",
+    source_id: "source-1",
+    idempotency_key: "active-key",
+    status: "running",
+    config_revision: 1,
+    compatibility_fingerprint: "a".repeat(64),
+    error_code: null,
+    created_at: "2026-11-29T00:00:00Z",
+    updated_at: "2026-11-29T00:00:00Z",
+  };
+  const calls: Array<{ sql: string; values: readonly unknown[] }> = [];
+  const db: SqlExecutor = {
+    async query(sql, values = []) {
+      calls.push({ sql, values });
+      if (/INSERT INTO scribe_phase2_jobs/i.test(sql)) return { rows: [] };
+      if (/idempotency_key = \$2/i.test(sql)) return { rows: [] };
+      if (/SELECT \* FROM scribe_phase2_sources WHERE source_id = \$1/i.test(sql)) {
+        return { rows: [{
+          source_id: "source-1",
+          display_name: "OpenCode docs",
+          github_owner: "anomalyco",
+          github_repository: "opencode",
+          git_ref: "dev",
+          paths: ["services/site/src/docs/content/index.mdx"],
+          max_documents: 1,
+          permission_status: "granted",
+          rights_status: "confirmed",
+          config_revision: 1,
+          compatibility_fingerprint: "a".repeat(64),
+          latest_snapshot_id: null,
+          created_at: "2026-11-29T00:00:00Z",
+          updated_at: "2026-11-29T00:00:00Z",
+        }] };
+      }
+      if (/status IN \('queued', 'running'\)/i.test(sql)) return { rows: [activeJob] };
+      throw new Error("unexpected query");
+    },
+  };
+  const repository = new Phase2PostgresRepository(db);
+
+  const claim = await repository.claimJob({
+    jobId: "job-new",
+    sourceId: "source-1",
+    idempotencyKey: "different-key",
+    configRevision: 1,
+    compatibilityFingerprint: "a".repeat(64),
+  });
+
+  assert.deepEqual(claim, { outcome: "conflict" });
+  assert.equal(calls.length, 4);
+  assert.match(calls[3]!.sql, /source_id\s*=\s*\$1[\s\S]*status IN \('queued', 'running'\)/i);
 });
 
 test("budget reservation is atomic and durable", async () => {

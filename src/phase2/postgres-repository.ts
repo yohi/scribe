@@ -163,6 +163,10 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
          FROM locked_budget AS budget
          JOIN authorized_source ON true
          WHERE budget.reserved_count + budget.committed_count + 1 <= budget.limit_count
+           AND NOT EXISTS (
+             SELECT 1 FROM scribe_phase2_jobs AS active
+             WHERE active.source_id = $2 AND active.status IN ('queued', 'running')
+           )
          ON CONFLICT (reservation_id) DO NOTHING
          RETURNING budget_key, amount
        ),
@@ -182,6 +186,10 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
          WHERE source.source_id = $2
            AND source.permission_status = 'granted' AND source.rights_status = 'confirmed'
            AND source.config_revision = $4 AND source.compatibility_fingerprint = $5
+           AND NOT EXISTS (
+             SELECT 1 FROM scribe_phase2_jobs AS active
+             WHERE active.source_id = source.source_id AND active.status IN ('queued', 'running')
+           )
          ON CONFLICT (source_id, idempotency_key) DO NOTHING
          RETURNING *, true AS created
        )
@@ -214,6 +222,13 @@ SourceRepository, JobRepository, SnapshotRepository, BudgetRepository, ObjectRec
       source.compatibilityFingerprint !== input.compatibilityFingerprint) {
       return { outcome: "unauthorized" };
     }
+    const activeResult = await this.db.query(
+      `SELECT * FROM scribe_phase2_jobs
+       WHERE source_id = $1 AND status IN ('queued', 'running')
+       LIMIT 1`,
+      [input.sourceId],
+    );
+    if (activeResult.rows[0]) return { outcome: "conflict" };
     return { outcome: "budget_exhausted" };
   }
 

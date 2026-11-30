@@ -397,8 +397,19 @@ function parseManifest(bytes: Uint8Array): {
 }
 
 function safeErrorCode(error: unknown): string {
-  if (error instanceof Error && /budget/i.test(error.message)) return "budget_exhausted";
-  if (error instanceof Error && /source|job|snapshot|configuration|permission|rights/i.test(error.message)) {
+  if (!(error instanceof Error)) return "request_failed";
+  if ([
+    "source_invalid",
+    "source_version_invalid",
+    "permission_invalid",
+    "source configuration is invalid",
+    "source permission state is invalid",
+    "expected source version is invalid",
+  ].includes(error.message)) {
+    return "request_failed";
+  }
+  if (/budget/i.test(error.message)) return "budget_exhausted";
+  if (/source|job|snapshot|configuration|permission|rights/i.test(error.message)) {
     return "conflict";
   }
   return "request_failed";

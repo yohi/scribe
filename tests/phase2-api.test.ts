@@ -58,6 +58,7 @@ function makeHarness(options: {
   const sourceRepo = {
     async registerSource(input: typeof source) {
       calls.push("register");
+      if (!input.displayName.trim()) throw new Error("source configuration is invalid");
       const row = { ...input, permissionStatus: "pending" as const, rightsStatus: "unknown" as const };
       sources.set(row.sourceId, row);
       return row;
@@ -241,6 +242,71 @@ test("source CRUD does not grant permission", async () => {
   assert.equal((await created.json() as { permissionStatus: string }).permissionStatus, "pending");
   const listed = await handler(request("/api/v1/sources", { token, owner }));
   assert.equal(listed.status, 200);
+});
+
+test("source, update, and permission payload validation errors return 400", async () => {
+  const { handler } = makeHarness();
+  const sourcePath = `/api/v1/sources/${source.sourceId}`;
+
+  const invalidSource = await handler(request("/api/v1/sources", {
+    method: "POST",
+    token,
+    owner,
+    body: {
+      displayName: 5,
+      owner: "example",
+      repository: "docs",
+      ref: "main",
+      paths: ["docs/index.md"],
+      maxDocuments: 1,
+    },
+  }));
+  assert.equal(invalidSource.status, 400);
+
+  const invalidSourceConfiguration = await handler(request("/api/v1/sources", {
+    method: "POST",
+    token,
+    owner,
+    body: {
+      displayName: "",
+      owner: "example",
+      repository: "docs",
+      ref: "main",
+      paths: ["docs/index.md"],
+      maxDocuments: 1,
+    },
+  }));
+  assert.equal(invalidSourceConfiguration.status, 400);
+
+  const invalidUpdateVersion = await handler(request(sourcePath, {
+    method: "PATCH",
+    token,
+    owner,
+    body: {
+      displayName: "Docs",
+      owner: "example",
+      repository: "docs",
+      ref: "main",
+      paths: ["docs/index.md"],
+      maxDocuments: 1,
+      expectedConfigRevision: 0,
+      expectedCompatibilityFingerprint: "a".repeat(64),
+    },
+  }));
+  assert.equal(invalidUpdateVersion.status, 400);
+
+  const invalidPermission = await handler(request(`${sourcePath}/permission`, {
+    method: "POST",
+    token,
+    owner,
+    body: {
+      permissionStatus: "granted",
+      rightsStatus: "unknown",
+      expectedConfigRevision: 1,
+      expectedCompatibilityFingerprint: "a".repeat(64),
+    },
+  }));
+  assert.equal(invalidPermission.status, 400);
 });
 
 test("manual sync claims one job and reserves before GitHub", async () => {
