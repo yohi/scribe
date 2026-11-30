@@ -66,6 +66,16 @@ test("job and failure reason are visible", async () => {
   assert.match(script, /showJob\(error\.jobId\)/);
 });
 
+test("unknown publication outcome is distinguished and directs Owner to existing Job status", async () => {
+  const { script } = await getApp();
+
+  assert.match(script, /error\.code = body\.error/);
+  assert.match(script, /error\.code === "publication_state_unknown"/);
+  assert.match(script, /Check existing Job/);
+  assert.match(script, /status before retrying; no retry was started/);
+  assert.match(script, /if \(error\.jobId\) await showJob\(error\.jobId\)/);
+});
+
 test("snapshot documents and download formats are linked", async () => {
   const { script } = await getApp();
   assert.match(script, /"Combined Markdown", "combined"/);

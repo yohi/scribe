@@ -515,12 +515,9 @@ function hasMdxOnlySyntax(source: string): boolean {
 }
 
 function assertNoConflictingRightsNotice(path: string, source: string): void {
-  const frontmatter = extractFrontmatter(source);
-  const declaredLicense = /^(?:license|spdx-license-identifier)\s*:\s*["']?([^"'\r\n]+)/im.exec(frontmatter)?.[1]?.trim();
-  const spdxNotice = /SPDX-License-Identifier\s*:\s*([A-Za-z0-9.+-]+)/i.exec(source)?.[1];
+  const declaredLicenses = extractDeclaredLicenses(source);
   const copyrightLines = source.split(/\r?\n/).slice(0, 30).filter((line) => /\bcopyright\b/i.test(line));
-  if ((declaredLicense && !/^MIT(?: License)?$/i.test(declaredLicense)) ||
-    (spdxNotice && !/^MIT(?: License)?$/i.test(spdxNotice)) ||
+  if (declaredLicenses.some((license) => normalizeLicenseIdentifier(license) !== "MIT") ||
     /all rights reserved|third[- ]party (?:content|material|license)/i.test(source) ||
     copyrightLines.some((line) => !/opencode/i.test(line))) {
     throw new Error(`${path}: explicit conflicting or third-party rights notice; acquisition stopped`);
@@ -530,7 +527,10 @@ function assertNoConflictingRightsNotice(path: string, source: string): void {
 export function identifyGitHubLicense(content: string): string {
   if (typeof content !== "string" || !content.trim()) return "unknown";
   if (/all rights reserved|third[- ]party (?:content|material|license)/i.test(content)) return "unknown";
-  const spdx = /SPDX-License-Identifier\s*:\s*([A-Za-z0-9.+-]+)/i.exec(content)?.[1];
+  const declaredLicenses = extractDeclaredLicenses(content);
+  const normalizedLicenses = declaredLicenses.map(normalizeLicenseIdentifier);
+  if (normalizedLicenses.some((license) => !license) ||
+    new Set(normalizedLicenses).size > 1) return "unknown";
   const header = /^MIT License\b/im.test(content)
     ? "MIT"
     : /^Apache License\s*\n\s*Version 2\.0/im.test(content)
@@ -538,9 +538,9 @@ export function identifyGitHubLicense(content: string): string {
       : /Redistribution and use in source and binary forms, with or without modification/i.test(content)
         ? "BSD"
         : undefined;
-  if (spdx) {
-    const identified = normalizeLicenseIdentifier(spdx);
-    if (!identified || (header && header !== identified && !(header === "BSD" && identified.startsWith("BSD-")))) {
+  if (normalizedLicenses.length) {
+    const identified = normalizedLicenses[0]!;
+    if (header && header !== identified && !(header === "BSD" && identified.startsWith("BSD-"))) {
       return "unknown";
     }
     return identified;
@@ -551,6 +551,7 @@ export function identifyGitHubLicense(content: string): string {
 function normalizeLicenseIdentifier(value: string): string | undefined {
   const known: Record<string, string> = {
     "mit": "MIT",
+    "mit license": "MIT",
     "apache-2.0": "Apache-2.0",
     "bsd": "BSD",
     "bsd-2-clause": "BSD-2-Clause",
@@ -566,12 +567,8 @@ function assertNoConflictingParameterizedRightsNotice(
   owner: string,
   repository: string,
 ): void {
-  const frontmatter = extractFrontmatter(content);
-  const declaredLicense = /^(?:license|spdx-license-identifier)\s*:\s*["']?([^"'\r\n]+)/im
-    .exec(frontmatter)?.[1]?.trim();
-  const spdxNotice = /SPDX-License-Identifier\s*:\s*([A-Za-z0-9.+-]+)/i.exec(content)?.[1];
-  const recognizedNotices = [declaredLicense, spdxNotice].filter((notice): notice is string => Boolean(notice));
-  const conflictingLicense = recognizedNotices.some((notice) =>
+  const declaredLicenses = extractDeclaredLicenses(content);
+  const conflictingLicense = declaredLicenses.some((notice) =>
     normalizeLicenseIdentifier(notice) !== repositoryLicense
   );
   const copyrightLines = content.split(/\r?\n/)
@@ -582,6 +579,30 @@ function assertNoConflictingParameterizedRightsNotice(
     /all rights reserved|third[- ]party (?:content|material|license)/i.test(content)) {
     throw new Error(`${path}: explicit conflicting or third-party rights notice; acquisition stopped`);
   }
+}
+
+function extractDeclaredLicenses(content: string): string[] {
+  const declarations: string[] = [];
+  const frontmatter = extractFrontmatter(content);
+  const frontmatterPattern = /^(?:license|spdx-license-identifier)[ \t]*:[ \t]*(.*?)[ \t]*$/gim;
+  for (const match of frontmatter.matchAll(frontmatterPattern)) {
+    declarations.push(normalizeLicenseDeclaration(match[1]!));
+  }
+
+  const spdxPattern = /SPDX-License-Identifier[ \t]*:[ \t]*([^\r\n]*)/gi;
+  for (const match of content.matchAll(spdxPattern)) {
+    declarations.push(normalizeLicenseDeclaration(match[1]!));
+  }
+  return declarations;
+}
+
+function normalizeLicenseDeclaration(value: string): string {
+  let declaration = value.trim().replace(/(?:\*\/|-->)[ \t]*$/, "").trim();
+  if ((declaration.startsWith('"') && declaration.endsWith('"')) ||
+    (declaration.startsWith("'") && declaration.endsWith("'"))) {
+    declaration = declaration.slice(1, -1).trim();
+  }
+  return declaration;
 }
 
 function escapeRegExp(value: string): string {

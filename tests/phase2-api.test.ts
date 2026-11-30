@@ -11,6 +11,7 @@ import type {
   SourceRepository,
 } from "../src/phase2/model.ts";
 import { createPhase2Handler } from "../src/phase2/api.ts";
+import { SnapshotPublicationStateUnknownError } from "../src/phase2/snapshot-service.ts";
 
 const token = "phase2-service-token-that-is-at-least-32-bytes";
 const owner = "owner@example.com";
@@ -31,7 +32,11 @@ const source: SourceRecord = {
   updatedAt: "2026-11-29T00:00:00.000Z",
 };
 
-function makeHarness(options: { coverage?: "complete" | "partial"; failProvider?: boolean } = {}) {
+function makeHarness(options: {
+  coverage?: "complete" | "partial";
+  failProvider?: boolean;
+  unknownPublication?: boolean;
+} = {}) {
   const calls: string[] = [];
   const sources = new Map([[source.sourceId, { ...source }]]);
   const jobs = new Map<string, Phase2Job>();
@@ -157,6 +162,9 @@ function makeHarness(options: { coverage?: "complete" | "partial"; failProvider?
       calls.push("snapshot-commit");
       if (providerResult.coverage !== "complete") throw new Error("partial acquisition cannot be committed");
       assert.ok(jobId);
+      if (options.unknownPublication) throw new SnapshotPublicationStateUnknownError();
+      const completedJob = jobs.get(jobId);
+      if (completedJob) jobs.set(jobId, { ...completedJob, status: "complete" });
       return snapshot;
     },
     async readArtifact() {
@@ -245,6 +253,10 @@ test("manual sync claims one job and reserves before GitHub", async () => {
     idempotency: "request-1",
   }));
   assert.equal(response.status, 202);
+  const responseBody = await response.json() as { status: string; jobId: string; snapshotId: string };
+  assert.equal(responseBody.status, "complete");
+  assert.ok(responseBody.jobId);
+  assert.ok(responseBody.snapshotId);
   assert.ok(calls.indexOf("budget:global:jobs") < calls.indexOf("provider"));
   assert.ok(calls.indexOf("budget:global:github_https") < calls.indexOf("provider"));
 });
@@ -298,7 +310,35 @@ test("job reports safe failure reason", async () => {
   }));
   assert.equal(response.status, 502);
   assert.ok(calls.includes("job:failed"));
+  assert.equal(calls.includes("snapshot-commit"), false);
   assert.equal((await response.text()).includes("sensitive upstream"), false);
+});
+
+test("unknown snapshot publication is returned with the same job and does not fail or reacquire it", async () => {
+  const { handler, calls, sources, jobs } = makeHarness({ unknownPublication: true });
+  sources.set(source.sourceId, { ...source, permissionStatus: "granted", rightsStatus: "confirmed" });
+  const path = `/api/v1/sources/${source.sourceId}/sync`;
+  const response = await handler(request(path, {
+    method: "POST",
+    token,
+    owner,
+    idempotency: "publication-unknown",
+  }));
+  const body = await response.json() as { error: string; jobId: string };
+
+  assert.equal(response.status, 503);
+  assert.equal(body.error, "publication_state_unknown");
+  assert.ok(body.jobId);
+  assert.ok(jobs.has(body.jobId));
+  assert.equal(calls.includes("job:failed"), false);
+  assert.equal(calls.filter((call) => call === "provider").length, 1);
+  assert.equal(calls.filter((call) => call === "snapshot-commit").length, 1);
+
+  const status = await handler(request(`/api/v1/jobs/${body.jobId}`, { token, owner }));
+  assert.equal(status.status, 200);
+  assert.equal((await status.json() as Phase2Job).status, "running");
+  assert.equal(calls.filter((call) => call === "provider").length, 1);
+  assert.equal(calls.filter((call) => call === "snapshot-commit").length, 1);
 });
 
 test("partial run keeps latest", async () => {

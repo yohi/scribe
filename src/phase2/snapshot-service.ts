@@ -21,6 +21,15 @@ const decoder = new TextDecoder("utf-8", { fatal: true });
 
 export type ArtifactFormat = "document" | "combined" | "manifest" | "zip";
 
+export class SnapshotPublicationStateUnknownError extends Error {
+  readonly code = "publication_state_unknown";
+
+  constructor() {
+    super("snapshot publication state is unknown");
+    this.name = "SnapshotPublicationStateUnknownError";
+  }
+}
+
 export interface VerifiedArtifact {
   snapshotId: string;
   bytes: Uint8Array;
@@ -148,7 +157,7 @@ export class SnapshotService {
           return persistedSnapshot;
         }
       } catch {
-        throw new Error("snapshot publication state is unknown");
+        throw new SnapshotPublicationStateUnknownError();
       }
       throw error;
     }

@@ -12,7 +12,10 @@ import type {
   SourceRecord,
   SourceRepository,
 } from "../src/phase2/model.ts";
-import { SnapshotService } from "../src/phase2/snapshot-service.ts";
+import {
+  SnapshotPublicationStateUnknownError,
+  SnapshotService,
+} from "../src/phase2/snapshot-service.ts";
 import { Phase2ReservedStorage } from "../src/phase2/phase2-storage.ts";
 
 const fingerprint = "a".repeat(64);
@@ -297,7 +300,10 @@ test("ambiguous atomic publication is reconciled from durable state", async () =
 test("unreadable publication result is reported unknown without replacing old latest", async () => {
   const { service, job, sourceRecord } = makeHarness({ finalizeFailure: "unreadable" });
 
-  await assert.rejects(service.commit("job-1", source, makeResult()), /publication state is unknown/i);
+  await assert.rejects(
+    service.commit("job-1", source, makeResult()),
+    SnapshotPublicationStateUnknownError,
+  );
 
   assert.equal(job.status, "running");
   assert.equal(sourceRecord.latestSnapshotId, "previous");

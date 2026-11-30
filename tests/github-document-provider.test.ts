@@ -373,6 +373,56 @@ test("parameterized provider rejects unknown license before requesting documents
   assert.equal(requests.length, 2, "only commit resolution and LICENSE may be requested");
 });
 
+test("parameterized provider accepts one supported SPDX identifier", async () => {
+  const { provider } = makeParameterizedProvider({
+    license: "MIT License\nSPDX-License-Identifier: MIT\n",
+  });
+
+  const result = await provider.acquire();
+
+  assert.ok(result.license.content.includes("SPDX-License-Identifier: MIT"));
+  assert.equal(result.documents.length, 1);
+});
+
+test("parameterized provider preserves support for another single SPDX identifier", async () => {
+  const { provider } = makeParameterizedProvider({
+    license: "Apache License\nVersion 2.0\nSPDX-License-Identifier: Apache-2.0\n",
+  });
+
+  const result = await provider.acquire();
+
+  assert.ok(result.license.content.includes("SPDX-License-Identifier: Apache-2.0"));
+  assert.equal(result.documents.length, 1);
+});
+
+test("parameterized provider rejects unsupported SPDX expressions and identifiers before document requests", async () => {
+  for (const declaration of [
+    "MIT AND GPL-3.0-only",
+    "MIT OR GPL-3.0-only",
+    "MIT WITH Classpath-exception-2.0",
+    "MIT\nSPDX-License-Identifier: GPL-3.0-only",
+    "made-up-license",
+  ]) {
+    const { provider, requests } = makeParameterizedProvider({
+      license: `SPDX-License-Identifier: ${declaration}\n`,
+    });
+
+    await assert.rejects(provider.acquire(), /license|rights/i, declaration);
+
+    assert.equal(requests.length, 2, `must reject ${declaration} before document requests`);
+  }
+});
+
+test("parameterized provider permits repeated identical SPDX declarations", async () => {
+  const { provider } = makeParameterizedProvider({
+    license: "MIT License\nSPDX-License-Identifier: MIT\nSPDX-License-Identifier: MIT\n",
+  });
+
+  const result = await provider.acquire();
+
+  assert.equal(result.documents.length, 1);
+});
+
 test("parameterized provider stops on document-level conflicting license or third-party notice", async () => {
   const { provider, requests } = makeParameterizedProvider({
     paths: ["docs/first.md", "docs/second.md"],
@@ -386,6 +436,69 @@ test("parameterized provider stops on document-level conflicting license or thir
   await assert.rejects(provider.acquire(), /conflicting|third-party/i);
 
   assert.equal(requests.length, 3, "provider must stop after the first conflicting document");
+  assert.ok(requests.at(-1)?.endsWith("/docs/first.md"));
+});
+
+test("parameterized provider stops before documents when LICENSE declarations conflict", async () => {
+  const { provider, requests } = makeParameterizedProvider({
+    license: "MIT License\nSPDX-License-Identifier: MIT\nSPDX-License-Identifier: GPL-3.0-only\n",
+  });
+
+  await assert.rejects(provider.acquire(), /license|rights/i);
+
+  assert.equal(requests.length, 2, "only commit resolution and LICENSE may be requested");
+});
+
+test("parameterized provider rejects conflicting frontmatter and SPDX before requesting later documents", async () => {
+  const { provider, requests } = makeParameterizedProvider({
+    paths: ["docs/first.md", "docs/second.md"],
+    maxDocuments: 2,
+    documentContent: new Map([
+      ["docs/first.md", "---\nlicense: MIT\n---\nSPDX-License-Identifier: Apache-2.0\n# First\n"],
+      ["docs/second.md", "# Must not be requested\n"],
+    ]),
+  });
+
+  await assert.rejects(provider.acquire(), /conflicting|third-party/i);
+
+  assert.equal(requests.length, 3);
+  assert.ok(requests.at(-1)?.endsWith("/docs/first.md"));
+});
+
+test("parameterized provider checks every frontmatter license declaration", async () => {
+  const { provider, requests } = makeParameterizedProvider({
+    paths: ["docs/first.md", "docs/second.md"],
+    maxDocuments: 2,
+    documentContent: new Map([
+      ["docs/first.md", "---\nlicense: MIT\nspdx-license-identifier: GPL-3.0-only\n---\n# First\n"],
+      ["docs/second.md", "# Must not be requested\n"],
+    ]),
+  });
+
+  await assert.rejects(provider.acquire(), /conflicting|third-party/i);
+
+  assert.equal(requests.length, 3);
+  assert.ok(requests.at(-1)?.endsWith("/docs/first.md"));
+});
+
+test("parameterized provider rejects multiple conflicting document SPDX declarations before later documents", async () => {
+  const { provider, requests } = makeParameterizedProvider({
+    paths: ["docs/first.md", "docs/second.md"],
+    maxDocuments: 2,
+    documentContent: new Map([
+      [
+        "docs/first.md",
+        "# First\nSPDX-License-Identifier: MIT\n" +
+          "Ordinary text that pushes a later declaration beyond a short header scan.\n".repeat(40) +
+          "SPDX-License-Identifier: GPL-3.0-only\n",
+      ],
+      ["docs/second.md", "# Must not be requested\n"],
+    ]),
+  });
+
+  await assert.rejects(provider.acquire(), /conflicting|third-party/i);
+
+  assert.equal(requests.length, 3);
   assert.ok(requests.at(-1)?.endsWith("/docs/first.md"));
 });
 

@@ -199,6 +199,7 @@ export const APP_SCRIPT = String.raw`(() => {
       } catch {}
       if (typeof body.error === "string") message = body.error;
       const error = new Error(message);
+      if (typeof body.error === "string") error.code = body.error;
       if (typeof body.jobId === "string") error.jobId = body.jobId;
       throw error;
     }
@@ -426,6 +427,15 @@ export const APP_SCRIPT = String.raw`(() => {
       }
       if (result.jobId) await showJob(result.jobId);
     } catch (error) {
+      if (error.code === "publication_state_unknown") {
+        if (error.jobId) await showJob(error.jobId);
+        setNotice(
+          "Snapshot publication outcome is unknown. Check existing Job " + (error.jobId || "") +
+            " status before retrying; no retry was started.",
+          true,
+        );
+        return;
+      }
       if (error.jobId) await showJob(error.jobId);
       setNotice(error.message, true);
     }

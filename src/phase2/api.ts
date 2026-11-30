@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { GitHubDocumentSourceResult } from "../phase1/github-document-provider.ts";
-import type {
-  ArtifactFormat,
-  SnapshotService,
+import {
+  SnapshotPublicationStateUnknownError,
+  type ArtifactFormat,
+  type SnapshotService,
 } from "./snapshot-service.ts";
 import type {
   BudgetRepository,
@@ -226,7 +227,10 @@ async function runManualSync(
       snapshotId: snapshot.snapshotId,
       finishedAt: now().toISOString(),
     }, 202);
-  } catch {
+  } catch (error) {
+    if (error instanceof SnapshotPublicationStateUnknownError) {
+      return json({ error: "publication_state_unknown", jobId }, 503);
+    }
     try {
       await dependencies.jobs.updateJob(jobId, "failed", "acquisition_failed");
     } catch {
